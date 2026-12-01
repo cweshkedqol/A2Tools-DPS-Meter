@@ -1,0 +1,322 @@
+From 9f225fa30fc57078a60ec9307c70c44d879e3b10 Mon Sep 17 00:00:00 2001
+From: Narelle Chong <narellechong97@gmail.com>
+Date: Tue, 1 Dec 2026 08:57:37 +0000
+Subject: [PATCH] Simulate a boss encounter in browser preview
+
+---
+ index.html                     |   1 +
+ public/src/js/mockTauri.js     |  44 +++++++++++--
+ public/src/js/previewCombat.js |  88 ++++++++++++++++++++++++++
+ tests/preview-combat.test.mjs  | 110 +++++++++++++++++++++++++++++++++
+ 4 files changed, 237 insertions(+), 6 deletions(-)
+ create mode 100644 public/src/js/previewCombat.js
+ create mode 100644 tests/preview-combat.test.mjs
+
+diff --git a/index.html b/index.html
+index 0200adb..885a426 100644
+--- a/index.html
++++ b/index.html
+@@ -1797,6 +1797,7 @@
+         </a>
+       </div>
+     </div>
++    <script src="/src/js/previewCombat.js"></script>
+     <script src="/src/js/mockTauri.js"></script>
+     <script src="/src/js/tauriBridge.js?v=202b2"></script>
+     <script src="/src/js/battleTime.js"></script>
+diff --git a/public/src/js/mockTauri.js b/public/src/js/mockTauri.js
+index 241206d..db4467f 100644
+--- a/public/src/js/mockTauri.js
++++ b/public/src/js/mockTauri.js
+@@ -20,6 +20,17 @@
+ 
+     const listeners = new Map();
+     const settings = {};
++    const unsupportedCommands = new Set();
++    const combat = window.createPreviewCombat();
++    let combatTimer;
++
++    function startCombatTimer() {
++        combatTimer = setInterval(() => {
++            const snapshot = combat.step();
++            if (snapshot.targetCurrentHp === 0) clearInterval(combatTimer);
++            emit("dps-update", snapshot);
++        }, 1000);
++    }
+ 
+     function emit(eventName, payload) {
+         const callbacks = listeners.get(eventName);
+@@ -47,8 +58,6 @@
+     }
+ 
+     async function invoke(command, args = {}) {
+-        console.debug("[Preview] invoke:", command, args);
+-
+         switch (command) {
+ 
+             case "build_features":
+@@ -58,6 +67,26 @@
+                     meterAnchor: false
+                 };
+ 
++            case "get_dps_snapshot":
++                return combat.snapshot();
++
++            case "reset_combat": {
++                clearInterval(combatTimer);
++                const emptySnapshot = combat.reset();
++                startCombatTimer();
++                // Let the bridge finish clearing its cached snapshot before it
++                // receives the empty update that acknowledges the reset.
++                await Promise.resolve();
++                emit("dps-update", emptySnapshot);
++                return null;
++            }
++
++            case "get_aion2_window_title":
++                return "AION2 (simulated)";
++
++            case "get_capture_status":
++                return { device: "Browser preview", port: 0 };
++
+             case "get_app_version":
+                 return "0.1.0-preview";
+ 
+@@ -105,10 +134,12 @@
+                 return null;
+ 
+             default:
+-                console.warn(
+-                    "[Preview] Unimplemented command:",
+-                    command
+-                );
++                // Keep unsupported actions local, including online commands.
++                // Log once per command so polling does not flood the console.
++                if (!unsupportedCommands.has(command)) {
++                    unsupportedCommands.add(command);
++                    console.warn("[Preview] Unsupported Tauri command:", command);
++                }
+                 return null;
+         }
+     }
+@@ -143,6 +174,7 @@
+         settings
+     };
+ 
++    startCombatTimer();
+     console.info("[Preview] Mock Tauri API ready");
+ 
+ })();
+diff --git a/public/src/js/previewCombat.js b/public/src/js/previewCombat.js
+new file mode 100644
+index 0000000..feeaf29
+--- /dev/null
++++ b/public/src/js/previewCombat.js
+@@ -0,0 +1,88 @@
++/**
++ * A deterministic encounter for the browser preview. Each step represents one
++ * second of combat. The caller controls when steps run.
++ */
++(() => {
++  "use strict";
++
++  if (window.__TAURI__ || new URLSearchParams(window.location.search).get("preview") !== "1") return;
++
++  const bossHp = 6_000_000;
++  const party = [
++    { id: 101, nickname: "Aster", job: "Templar", hit: 18_000, burstEvery: 6 },
++    { id: 102, nickname: "Briar", job: "Gladiator", hit: 32_000, burstEvery: 4 },
++    { id: 103, nickname: "Cinder", job: "Sorcerer", hit: 40_000, burstEvery: 5 },
++    { id: 104, nickname: "Dawn", job: "Cleric", hit: 10_000, burstEvery: 8 },
++  ];
++
++  window.createPreviewCombat = () => {
++    let elapsedSeconds = 0;
++    let remainingHp = bossHp;
++    const totals = new Map();
++
++    function snapshot() {
++      const active = elapsedSeconds > 0;
++      const totalDamage = bossHp - remainingHp;
++      const map = {};
++      for (const { id, nickname, job } of party) {
++        const stats = totals.get(id);
++        if (!stats) continue;
++        map[id] = {
++          nickname,
++          job,
++          ...stats,
++          dps: stats.amount / elapsedSeconds,
++          hps: stats.healAmount / elapsedSeconds,
++          damageContribution: stats.amount / totalDamage * 100,
++        };
++      }
++      return {
++        map,
++        targetName: active ? "[Preview] Ashen Sentinel" : "",
++        targetMode: "bossTargets",
++        targetId: active ? 901 : 0,
++        detailTargetIds: active ? [901] : [],
++        battleTime: elapsedSeconds * 1000,
++        localPlayerId: active ? party[0].id : null,
++        targetMaxHp: active ? bossHp : 0,
++        targetTotalDamage: totalDamage,
++        targetCurrentHp: active ? remainingHp : -1,
++        targetStaggerPct: -1,
++        targetIsBoss: active,
++        trainLimitReached: false,
++        targetMobCode: 0,
++        dungeonId: 0,
++        partyGeneration: 0,
++        zoneGeneration: 0,
++        instanceGeneration: 0,
++      };
++    }
++
++    function step() {
++      if (remainingHp === 0) return snapshot();
++
++      elapsedSeconds++;
++      const bossAttack = elapsedSeconds % 3 === 0 ? 9_000 : 0;
++      for (const [index, player] of party.entries()) {
++        const stats = totals.get(player.id) ?? { amount: 0, healAmount: 0, damageReceived: 0 };
++        const burst = elapsedSeconds % player.burstEvery === 0;
++        const damage = Math.min(remainingHp, player.hit * (burst ? 2 : 1));
++        remainingHp -= damage;
++        stats.amount += damage;
++        if (index === 0) stats.damageReceived += bossAttack;
++        if (player.job === "Cleric") stats.healAmount += bossAttack;
++        totals.set(player.id, stats);
++      }
++      return snapshot();
++    }
++
++    function reset() {
++      elapsedSeconds = 0;
++      remainingHp = bossHp;
++      totals.clear();
++      return snapshot();
++    }
++
++    return { snapshot, step, reset };
++  };
++})();
+diff --git a/tests/preview-combat.test.mjs b/tests/preview-combat.test.mjs
+new file mode 100644
+index 0000000..de2e58d
+--- /dev/null
++++ b/tests/preview-combat.test.mjs
+@@ -0,0 +1,110 @@
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import test from "node:test";
++import vm from "node:vm";
++
++const scripts = ["previewCombat.js", "mockTauri.js"].map((name) =>
++  readFileSync(new URL(`../public/src/js/${name}`, import.meta.url), "utf8")
++);
++
++function loadPreview({ search = "?preview=1", nativeApi } = {}) {
++  const window = { location: { search }, __TAURI__: nativeApi };
++  const timers = new Map();
++  const warnings = [];
++  let nextTimerId = 0;
++  const context = vm.createContext({
++    window,
++    URLSearchParams,
++    console: { info() {}, warn: (...args) => warnings.push(args) },
++    setInterval(callback, delay) {
++      assert.equal(delay, 1000);
++      timers.set(++nextTimerId, callback);
++      return nextTimerId;
++    },
++    clearInterval(id) {
++      timers.delete(id);
++    },
++  });
++  for (const script of scripts) vm.runInContext(script, context);
++  return { window, timers, warnings };
++}
++
++test("preview is opt-in and preserves the native API", () => {
++  for (const search of ["", "?preview=0"]) {
++    const { window, timers } = loadPreview({ search });
++    assert.equal(window.__TAURI__, undefined);
++    assert.equal(window.createPreviewCombat, undefined);
++    assert.equal(timers.size, 0);
++  }
++  const nativeApi = {};
++  const { window, timers } = loadPreview({ nativeApi });
++  assert.equal(window.__TAURI__, nativeApi);
++  assert.equal(window.createPreviewCombat, undefined);
++  assert.equal(timers.size, 0);
++});
++
++test("four players produce consistent totals through a repeatable boss kill", () => {
++  const { window } = loadPreview();
++  const combat = window.createPreviewCombat();
++  const replay = window.createPreviewCombat();
++  let snapshot;
++  for (let second = 1; second <= 60; second++) {
++    snapshot = combat.step();
++    assert.deepEqual(snapshot, replay.step());
++    const rows = Object.values(snapshot.map);
++    assert.equal(rows.length, 4);
++    assert.ok(snapshot.map[snapshot.localPlayerId]);
++    assert.equal(snapshot.battleTime, second * 1000);
++    assert.equal(rows.reduce((sum, row) => sum + row.amount, 0), snapshot.targetTotalDamage);
++    assert.equal(snapshot.targetCurrentHp, snapshot.targetMaxHp - snapshot.targetTotalDamage);
++    assert.ok(snapshot.targetCurrentHp >= 0);
++    assert.ok(Math.abs(rows.reduce((sum, row) => sum + row.damageContribution, 0) - 100) < 1e-9);
++    assert.equal(rows.reduce((sum, row) => sum + row.healAmount, 0), 9000 * Math.floor(second / 3));
++    assert.equal(rows.reduce((sum, row) => sum + row.damageReceived, 0), 9000 * Math.floor(second / 3));
++    for (const row of rows) {
++      assert.equal(row.dps, row.amount / second);
++      assert.equal(row.hps, row.healAmount / second);
++    }
++    if (snapshot.targetCurrentHp === 0) break;
++  }
++  assert.equal(snapshot.targetCurrentHp, 0);
++  assert.deepEqual(combat.step(), snapshot);
++});
++
++test("mock publishes snapshots and reset acknowledges before restarting combat", async () => {
++  const { window, timers } = loadPreview();
++  const { core, event } = window.__TAURI__;
++  const updates = [];
++  await event.listen("dps-update", ({ payload }) => updates.push(payload));
++  const tick = () => {
++    assert.equal(timers.size, 1);
++    timers.values().next().value();
++  };
++
++  tick();
++  const first = updates[0];
++  assert.equal(Object.keys(first.map).length, 4);
++  assert.deepEqual(await core.invoke("get_dps_snapshot"), first);
++  tick();
++  assert.equal(updates[1].battleTime, 2000);
++
++  // The real Refresh button calls both resetDps and restartTargetSelection.
++  const reset = core.invoke("reset_combat");
++  const secondReset = core.invoke("reset_combat");
++  assert.equal(updates.length, 2);
++  await Promise.all([reset, secondReset]);
++  assert.equal(updates.length, 4);
++  assert.equal(updates[2].battleTime, 0);
++  assert.equal(Object.keys(updates[2].map).length, 0);
++  tick();
++  assert.deepEqual(updates[4], first);
++});
++
++test("offline preview blocks submissions and logs unsupported commands once", async () => {
++  const { window, warnings } = loadPreview();
++  const { invoke } = window.__TAURI__.core;
++  assert.equal((await invoke("build_features")).online, false);
++  assert.equal(await invoke("upload_fight", { fightId: 1 }), null);
++  assert.equal(await invoke("upload_fight", { fightId: 1 }), null);
++  assert.deepEqual(warnings, [["[Preview] Unsupported Tauri command:", "upload_fight"]]);
++});
+-- 
+2.56.1
+
