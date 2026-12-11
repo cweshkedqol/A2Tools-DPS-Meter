@@ -1,7 +1,9 @@
 //! Which window is active, on KDE. Wayland tells no application about another
 //! application's windows, but KWin runs scripts and a script can call D-Bus:
 //! the one loaded here tells the meter each time the active window changes,
-//! for "Hide when AION2 isn't focused". Other desktops are not covered.
+//! for "Hide when AION2 isn't focused". On other X11 desktops the X server
+//! says which window is active (`watch_x11`); other Wayland desktops are not
+//! covered.
 //!
 //! On Wayland it also keeps the meter's windows where they were left (#76):
 //! no application may place its own windows there, but a KWin script may.
@@ -34,10 +36,19 @@ var SERVICE = "app.a2tools.DpsMeter", PATH = "/Focus", IFACE = "app.a2tools.DpsM
 var MY_PID = __PID__;
 function report(w) {
     callDBus(SERVICE, PATH, IFACE, "Active",
-             w ? String(w.pid) : "0", w ? String(w.resourceClass) : "", w ? String(w.caption) : "");
+             w ? String(w.pid) : "0", w ? String(w.resourceClass) : "", w ? name(w) : "");
 }
 function mine(w) {
     return !!w && Number(w.pid) === MY_PID;
+}
+// A window's title, without the mark a plugin window wears while it appears
+// without focus ("Heal Alert (no focus) (plugin)", kwin_rules::QUIET_MARK):
+// its place and the meter's notes are kept under the plain title.
+var QUIET_END = "__QUIET_MARK____PLUGIN_END__", PLUGIN_END = "__PLUGIN_END__";
+function name(w) {
+    var c = String(w.caption);
+    var n = c.length - QUIET_END.length;
+    return n >= 0 && c.substring(n) === QUIET_END ? c.substring(0, n) + PLUGIN_END : c;
 }
 // A plugin's widget (an alert's icon), titled "<plugin> · <name>".
 function widget(w) {
@@ -83,7 +94,7 @@ var overlayHeight = 0;
 function remember(w) {
     var g = w.frameGeometry;
     var h = overlay(w) && overlayHeight > 0 ? overlayHeight : Math.round(g.height);
-    callDBus(SERVICE, PATH, IFACE, "Geometry", String(w.caption), String(Math.round(g.x)), String(Math.round(g.y)),
+    callDBus(SERVICE, PATH, IFACE, "Geometry", name(w), String(Math.round(g.x)), String(Math.round(g.y)),
              String(Math.round(g.width)), String(h));
 }
 function onScreen(r) {
@@ -112,8 +123,50 @@ function followAnchor(known) {
         followAnchor(String(answer));
     });
 }
+// How to move each of the meter's widgets now up, by title (`place`): a
+// plugin placing its widget while it is open, which on Wayland no app can do
+// itself (the meter asks, `Moves`). Through the widget's own place, so the
+// hold and the top left it keeps go with it.
+var movers = {};
+function moveTo(caption, x, y) {
+    if (movers[caption]) {
+        movers[caption](x, y);
+        return;
+    }
+    var list = workspace.windowList ? workspace.windowList() : workspace.clientList();
+    for (var i = 0; i < list.length; i++) {
+        var w = list[i];
+        if (!mine(w) || name(w) !== caption) continue;
+        var g = w.frameGeometry;
+        w.frameGeometry = { x: x, y: y, width: g.width, height: g.height };
+        remember(w);
+    }
+}
+// Every one of the meter's windows on screen says where it is (the layout
+// editor, before it starts, for Cancel to put back one never moved).
+function reportAll() {
+    var list = workspace.windowList ? workspace.windowList() : workspace.clientList();
+    for (var i = 0; i < list.length; i++) {
+        var w = list[i];
+        if (mine(w) && !w.minimized && onScreen(w.frameGeometry)) remember(w);
+    }
+}
+// The meter answers "Moves" once it has one: "x,y,title"; "" after a while.
+// A move with no title asks every window where it is (reportAll).
+function followMoves() {
+    callDBus(SERVICE, PATH, IFACE, "Moves", function (answer) {
+        var s = String(answer);
+        var a = s.indexOf(","), b = a < 0 ? -1 : s.indexOf(",", a + 1);
+        if (b > 0 && b === s.length - 1) reportAll();
+        else if (b > 0) {
+            var x = Number(s.slice(0, a)), y = Number(s.slice(a + 1, b));
+            if (!isNaN(x) && !isNaN(y)) moveTo(s.slice(b + 1), x, y);
+        }
+        followMoves();
+    });
+}
 function place(w) {
-    callDBus(SERVICE, PATH, IFACE, "Placement", String(w.caption), function (answer) {
+    callDBus(SERVICE, PATH, IFACE, "Placement", name(w), function (answer) {
         var p = String(answer).split(",").map(Number);
         if (p.length !== 4 || p.some(isNaN)) return;
         var g = w.frameGeometry;
@@ -164,6 +217,18 @@ function place(w) {
                     widgetSize = Math.round(now.width) + "x" + seen;
                 }
             });
+        }
+        if (!main) {
+            movers[name(w)] = function (x, y) {
+                if (w.deleted) return;
+                r = { x: x, y: y };
+                var now = w.frameGeometry;
+                held = true;
+                w.frameGeometry = { x: x, y: y, width: now.width, height: now.height };
+                held = false;
+                // Kept where it was moved (the layout editor reads it back).
+                remember(w);
+            };
         }
         w.frameGeometryChanged.connect(function () {
             if (held || userMove || w.move || w.resize) return;
@@ -231,11 +296,14 @@ function follow(w) {
         // for a new window and activates it, so it took the focus from the
         // game (2.0.76, now that hidden windows are unmapped). It hands the
         // focus back, as an icon does; one the player opened keeps it.
-        callDBus(SERVICE, PATH, IFACE, "Quiet", String(w.caption), function (answer) {
+        // One titled for the quiet rule takes no focus as it appears, so the
+        // next time it is active the player clicked it: it keeps the focus.
+        var marked = name(w) !== String(w.caption);
+        callDBus(SERVICE, PATH, IFACE, "Quiet", name(w), function (answer) {
             if (String(answer) !== "true") return;
             var now = workspace.activeWindow || workspace.activeClient;
             if (now === w && lastOther && !lastOther.deleted) activate(lastOther);
-            else {
+            else if (!marked) {
                 fresh.push(w);
                 if (fresh.length > 32) fresh.shift();
             }
@@ -248,6 +316,7 @@ function follow(w) {
 // A window of the meter going away (hidden: on KDE the meter unmaps the
 // windows it hides) leaves its place behind, so it comes back there.
 function gone(w) {
+    if (mine(w)) delete movers[name(w)];
     if (mine(w) && onScreen(w.frameGeometry)) remember(w);
 }
 if (workspace.windowRemoved) workspace.windowRemoved.connect(gone);
@@ -261,6 +330,7 @@ var startActive = workspace.activeWindow || workspace.activeClient;
 current = startActive || null;
 if (startActive && !mine(startActive)) lastOther = startActive;
 followAnchor(mainAnchor);
+followMoves();
 if (workspace.windowActivated) {
     workspace.windowActivated.connect(onActivated);
     report(workspace.activeWindow);
@@ -314,6 +384,51 @@ static MAIN_GROWN: AtomicBool = AtomicBool::new(false);
 /// What the script last said it has (`Focus::anchor`), for `tell_grown`.
 static HEARD: std::sync::LazyLock<tokio::sync::watch::Sender<String>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(String::new()));
+/// Moves of open widgets the script is to make (`move_window`), the latest
+/// per window title, in the order asked.
+static MOVES: std::sync::Mutex<Vec<(String, i32, i32)>> = std::sync::Mutex::new(Vec::new());
+/// Wakes a held `Focus::moves` when a move is asked.
+static MOVE_ASKED: std::sync::LazyLock<tokio::sync::Notify> = std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// Move one of the meter's windows that is up, through KWin: on Wayland no
+/// app can move its own window. A plugin placing its widget while open
+/// (Roster's tracker growing up from its bottom edge stayed where KWin had
+/// it). False where KWin does not place the meter's windows.
+pub fn move_window(title: &str, x: i32, y: i32) -> bool {
+    if !kwin_places_windows() {
+        return false;
+    }
+    let mut moves = MOVES.lock().unwrap_or_else(|p| p.into_inner());
+    moves.retain(|(t, _, _)| t != title);
+    moves.push((title.to_string(), x, y));
+    drop(moves);
+    tracing::debug!(target: "windows", "KWin is asked to move \"{title}\" to {x},{y}");
+    MOVE_ASKED.notify_waiters();
+    true
+}
+
+/// Ask KWin's script where each of the meter's windows is now: each reports
+/// its place (`Focus::geometry`). False where KWin does not place them.
+pub fn report_places() -> bool {
+    if !kwin_places_windows() {
+        return false;
+    }
+    let mut moves = MOVES.lock().unwrap_or_else(|p| p.into_inner());
+    moves.retain(|(t, _, _)| !t.is_empty());
+    moves.push((String::new(), 0, 0));
+    drop(moves);
+    MOVE_ASKED.notify_waiters();
+    true
+}
+
+fn next_move() -> Option<String> {
+    let mut moves = MOVES.lock().unwrap_or_else(|p| p.into_inner());
+    (!moves.is_empty()).then(|| {
+        let (title, x, y) = moves.remove(0);
+        format!("{x},{y},{title}")
+    })
+}
+
 /// How long `tell_grown` waits for the script: a D-Bus round trip, a frame or
 /// two of KWin's.
 const HEARD_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
@@ -438,7 +553,7 @@ pub fn hyprland_places_windows() -> bool {
 /// is placed the same way on both (KWin says where a window was left, Hyprland
 /// is asked by `hide_in_place` before the window goes).
 pub fn save_place(window: &tauri::WebviewWindow) {
-    let (Ok(title), Ok(at), Ok(size)) = (window.title(), window.outer_position(), window.outer_size()) else {
+    let (Ok(title), Ok(at), Ok(size)) = (window.title().map(|t| crate::platform::kwin_rules::plain_title(&t)), window.outer_position(), window.outer_size()) else {
         return;
     };
     // On native Wayland a window can't read where it is (GTK says 0,0):
@@ -594,7 +709,7 @@ pub(super) fn save_place_at(title: &str, rect: Rect) {
 
 /// Where a window belongs, as the meter last kept it (#76).
 pub fn place_of(window: &tauri::WebviewWindow) -> Option<(i32, i32)> {
-    place_of_title(&window.title().ok()?)
+    place_of_title(&crate::platform::kwin_rules::plain_title(&window.title().ok()?))
 }
 
 /// `place_of` without the window, for the store alone.
@@ -730,15 +845,7 @@ impl Focus {
             }
         }
         let who = classify(pid.parse().unwrap_or(0), &class, &caption);
-        if who == Who::Game && !SEEN_GAME.swap(true, Ordering::Relaxed) {
-            tracing::info!("KWin: the game's window is active (class {class:?})");
-        }
-        let was = ACTIVE.swap(if who == Who::Other { 2 } else { 1 }, Ordering::Relaxed);
-        if was != ACTIVE.load(Ordering::Relaxed) && SEEN_GAME.load(Ordering::Relaxed) {
-            if let Some(on_change) = ON_CHANGE.get() {
-                on_change();
-            }
-        }
+        record(who, "KWin", &format!("class {class:?}"));
     }
 
     /// One of the meter's windows was moved or resized by the player.
@@ -801,6 +908,83 @@ impl Focus {
         }
         main_state()
     }
+
+    /// The next window the meter asks KWin to move (`move_window`), as
+    /// `"x,y,title"`: at once, or "" after ANCHOR_HOLD, for the script to ask
+    /// again (as `anchor`).
+    async fn moves(&self) -> String {
+        let asked = MOVE_ASKED.notified();
+        if let Some(next) = next_move() {
+            return next;
+        }
+        let _ = tauri::async_runtime::spawn(async move {
+            let _ = tokio::time::timeout(ANCHOR_HOLD, asked).await;
+        })
+        .await;
+        next_move().unwrap_or_default()
+    }
+}
+
+/// Note who is active now, as `source` (KWin, or the X server) told it, and
+/// tell `ON_CHANGE` when the game or the meter gains or loses the front.
+fn record(who: Who, source: &str, detail: &str) {
+    if who == Who::Game && !SEEN_GAME.swap(true, Ordering::Relaxed) {
+        tracing::info!("{source}: the game's window is active ({detail})");
+    }
+    let was = ACTIVE.swap(if who == Who::Other { 2 } else { 1 }, Ordering::Relaxed);
+    if was != ACTIVE.load(Ordering::Relaxed) && SEEN_GAME.load(Ordering::Relaxed) {
+        if let Some(on_change) = ON_CHANGE.get() {
+            on_change();
+        }
+    }
+}
+
+/// How often the X server is asked which window is active.
+const X11_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// An X11 session (not Wayland, where `_NET_ACTIVE_WINDOW` only covers
+/// XWayland's windows and says nothing of the rest).
+fn x11_session(session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
+    match session_type.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.eq_ignore_ascii_case("x11"),
+        None => wayland_display.is_none_or(str::is_empty),
+    }
+}
+
+/// Outside KDE on X11, the window manager keeps the active window on the
+/// root window (`_NET_ACTIVE_WINDOW`) for any client to read: asked four
+/// times a second on a thread of its own (with its own X connection).
+/// Cinnamon took the game as always in front, so "Hide when AION2 isn't
+/// focused" never hid (Plutia, 2026-12-09).
+fn watch_x11(on_change: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
+    if super::game_cursor::active_window().is_none() {
+        return Err("the window manager doesn't say which window is active (_NET_ACTIVE_WINDOW)".into());
+    }
+    let _ = ON_CHANGE.set(Box::new(on_change));
+    std::thread::Builder::new()
+        .name("x11-focus".into())
+        .spawn(|| {
+            let mut warned = false;
+            loop {
+                match super::game_cursor::active_window() {
+                    Some(Some((game, pid, title))) => {
+                        let who = if game { Who::Game } else { classify(pid, "", &title) };
+                        record(who, "X11", &format!("pid {pid}"));
+                        warned = false;
+                    }
+                    Some(None) => record(Who::Other, "X11", "no window"),
+                    None if !warned => {
+                        tracing::info!("X11: the active window can't be read now");
+                        warned = true;
+                    }
+                    None => {}
+                }
+                std::thread::sleep(X11_POLL);
+            }
+        })
+        .map_err(|e| format!("starting the X11 focus thread: {e}"))?;
+    tracing::info!("The X server reports the active window (_NET_ACTIVE_WINDOW)");
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -828,10 +1012,19 @@ fn classify(pid: u32, class: &str, caption: &str) -> Who {
     if crate::platform::procfs::is_aion2_process(&comm, &cmdline) { Who::Game } else { Who::Other }
 }
 
-/// Serve `Focus` on the session bus and load the script into KWin. Does
-/// nothing outside KDE: there the game is taken as always focused.
+/// Serve `Focus` on the session bus and load the script into KWin. Outside
+/// KDE on X11 the X server is asked instead (`watch_x11`); elsewhere (other
+/// Wayland desktops) the game is taken as always focused.
 pub fn watch(on_change: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
-    if !super::process::is_kde() || CONNECTION.get().is_some() {
+    if CONNECTION.get().is_some() || ON_CHANGE.get().is_some() {
+        return Ok(());
+    }
+    if !super::process::is_kde() {
+        let session = std::env::var("XDG_SESSION_TYPE").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        if x11_session(session.as_deref(), wayland.as_deref()) {
+            return watch_x11(on_change);
+        }
         return Ok(());
     }
     let connection = zbus::blocking::connection::Builder::session()
@@ -845,6 +1038,8 @@ pub fn watch(on_change: impl Fn() + Send + Sync + 'static) -> Result<(), String>
     let script = SCRIPT
         .replace("__PID__", &std::process::id().to_string())
         .replace("__OVERLAY_TITLE__", OVERLAY_TITLE)
+        .replace("__QUIET_MARK__", crate::platform::kwin_rules::QUIET_MARK)
+        .replace("__PLUGIN_END__", crate::platform::kwin_rules::PLUGIN_TITLE_END)
         .replace("__ANCHOR__", main_anchor().name());
     std::fs::write(&path, script).map_err(|e| format!("writing the script: {e}"))?;
 
@@ -868,6 +1063,17 @@ pub fn watch(on_change: impl Fn() + Send + Sync + 'static) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_window_is_read_from_x_only_in_x11_sessions() {
+        assert!(x11_session(Some("x11"), None));
+        assert!(x11_session(Some("X11"), Some("wayland-0")));
+        assert!(!x11_session(Some("wayland"), Some("wayland-0")));
+        assert!(!x11_session(Some("wayland"), None));
+        assert!(x11_session(None, None));
+        assert!(x11_session(Some(""), Some("")));
+        assert!(!x11_session(None, Some("wayland-0")));
+    }
 
     #[test]
     fn hyprland_monitors_are_in_layout_coordinates() {
@@ -961,6 +1167,19 @@ mod tests {
         assert_eq!(classify(0, "aion2.exe", ""), Who::Game);
         assert_eq!(classify(std::process::id(), "a2tools-dps-meter", "A2Tools DPS Meter"), Who::Meter);
         assert_eq!(classify(0, "firefox", "Mozilla Firefox"), Who::Other);
+    }
+
+    #[test]
+    fn a_widget_moved_twice_goes_to_its_latest_place_once() {
+        MOVES.lock().unwrap().clear();
+        for (title, x, y) in [("Roster · achievements", 10, 20), ("Event Timers · anchor", 5, 5), ("Roster · achievements", 10, 40)] {
+            let mut moves = MOVES.lock().unwrap();
+            moves.retain(|(t, _, _)| t != title);
+            moves.push((title.to_string(), x, y));
+        }
+        assert_eq!(next_move().as_deref(), Some("5,5,Event Timers · anchor"));
+        assert_eq!(next_move().as_deref(), Some("10,40,Roster · achievements"));
+        assert_eq!(next_move(), None);
     }
 
     #[test]

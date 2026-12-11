@@ -30,7 +30,8 @@ pub struct Stack {
     pub instance: u32,
     pub item: u32,
     pub count: u64,
-    /// `01` the bag, `0F` the personal warehouse; others as the game sends.
+    /// `01` the bag, `0F` the personal warehouse, `02` the Server Storage
+    /// (shared by the server's characters); others as the game sends.
     pub place: u8,
     /// When it disappears (unix ms), for an item that ends.
     pub expires: Option<i64>,
@@ -38,6 +39,9 @@ pub struct Stack {
 
 pub const BAG: u8 = 0x01;
 pub const WAREHOUSE: u8 = 0x0F;
+/// The Server Storage: the same stacks at each of the server's characters'
+/// logins (#209: 69 stacks, as its window counted them, for two characters).
+pub const SERVER_STORAGE: u8 = 0x02;
 
 fn read_u32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
@@ -79,8 +83,8 @@ fn stack_at(b: &[u8], at: usize, removed: bool) -> Option<Stack> {
     Some(Stack { instance, item, count, place, expires })
 }
 
-/// The whole list of a `11 56`: each stack in the bag and the warehouse, by
-/// instance. None when it isn't one.
+/// The whole list of a `11 56`: each stack in the bag, the warehouse and the
+/// Server Storage, by instance. None when it isn't one.
 pub fn list(packet: &[u8]) -> Option<BTreeMap<u32, Stack>> {
     let b = body(packet, [0x11, 0x56])?;
     if b.len() < 8 {
@@ -90,7 +94,7 @@ pub fn list(packet: &[u8]) -> Option<BTreeMap<u32, Stack>> {
     let mut at = 8;
     while at + 13 <= b.len() {
         match stack_at(b, at, false) {
-            Some(s) if s.place == BAG || s.place == WAREHOUSE => {
+            Some(s) if [BAG, WAREHOUSE, SERVER_STORAGE].contains(&s.place) => {
                 out.insert(s.instance, s);
                 at += 12;
             }
@@ -224,6 +228,35 @@ mod tests {
         assert_eq!(ends, Some(1_797_408_000_000), "ends 16 December 2026");
         assert_eq!(stacks.iter().find(|s| s.item == 532_000_014).and_then(|s| s.expires), None);
         assert_eq!(of(503_700_033, WAREHOUSE), 34, "Unknown Fissure tickets");
+    }
+
+    /// #209: the Server Storage (`02`) is kept beside the bag and the
+    /// warehouse; places the meter doesn't know still are not.
+    #[test]
+    fn the_server_storage_is_kept() {
+        use crate::combat::data_storage::DataStorage;
+        let stack = |instance, place| Stack { instance, item: 630_610_002, count: 3, place, expires: None };
+        let storage = DataStorage::new();
+        storage.set_inventory([stack(1, BAG), stack(2, SERVER_STORAGE), stack(3, 0x07)], true);
+        let mut kept: Vec<_> = storage.entry_list().inventory.expect("a login's list").iter().map(|s| (s.instance, s.place)).collect();
+        kept.sort();
+        assert_eq!(kept, [(1, BAG), (2, SERVER_STORAGE)]);
+        // Taken out: a change with none left.
+        storage.set_inventory([Stack { count: 0, ..stack(2, SERVER_STORAGE) }], false);
+        assert_eq!(storage.entry_list().inventory.unwrap().len(), 1);
+    }
+
+    /// #214: a login's list brings the Server Storage's stacks too, not only
+    /// the ones a `1B 56` changes later (2159 Refining Stones never showed).
+    #[test]
+    fn a_login_list_keeps_the_server_storage() {
+        let mut body = vec![0x10, 0x02, 0x02, 0, 0, 0, 0, 0];
+        body.extend(stack_bytes(0x000c_cf89, 0x021d, 503_700_032, 1, BAG, &BAG_TAIL));
+        body.extend(stack_bytes(0x0011_0203, 0x0007, 630_610_002, 2159, SERVER_STORAGE, &[0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        body.extend(stack_bytes(0x0011_0204, 0x0008, 630_610_003, 4, 0x07, &[0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let got = list(&packet([0x11, 0x56], &body)).expect("a list");
+        let stacks: Vec<_> = got.values().map(|s| (s.item, s.count, s.place)).collect();
+        assert_eq!(stacks, [(503_700_032, 1, BAG), (630_610_002, 2159, SERVER_STORAGE)]);
     }
 
     #[test]

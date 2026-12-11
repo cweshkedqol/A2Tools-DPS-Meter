@@ -308,6 +308,7 @@ impl StreamProcessor {
         self.parse_party_left_packet(packet);
         self.parse_party_join_packet(packet);
         self.parse_odyle_energy_packet(packet);
+        self.parse_subscription_packet(packet);
         self.parse_daily_duty_packet(packet);
         self.parse_shop_and_craft_packet(packet);
         self.parse_kinah_and_abyss_points_packet(packet);
@@ -318,6 +319,9 @@ impl StreamProcessor {
         if let Some((ip, port)) = server_move(packet) {
             tracing::info!("server move: the game goes to {ip}:{port}");
             crate::capture::combat_port_detector::announce_port(port);
+        }
+        if login_start(packet) {
+            self.data_storage.note_login_start();
         }
         if let Some((dbid, id)) = login_record(packet) {
             self.data_storage.note_login_record(id);
@@ -375,6 +379,10 @@ impl StreamProcessor {
         // Flight power, for the FP timer.
         if let Some(reading) = crate::capture::flight_power::parse(packet) {
             self.data_storage.note_flight_power(reading);
+        }
+        // Your HP and its maximum, after a whole resource sheet's entries.
+        for entry in crate::capture::flight_power::hp_entries(packet) {
+            self.data_storage.note_hp_tail(entry);
         }
         // The Black Cloud Merchant's stock, as a tab of the shop is opened.
         if let Some(market) = crate::capture::black_market::parse(packet) {
@@ -512,6 +520,24 @@ impl StreamProcessor {
         if entries.is_some() || whole_list {
             let now = self.override_timestamp.unwrap_or_else(crate::clock::now_ms);
             self.data_storage.set_entry_list(entries.unwrap_or_default(), energy, whole_list, now);
+        }
+    }
+
+    // ===== SUBSCRIPTIONS (3B E3) =====
+
+    /// The account's subscriptions, sent at each login: `3b e3 <count>`, then
+    /// per benefit `<benefit u8> <subscription u32> <start u64 ms> <end u64
+    /// ms>`, ended ones too. Membership (the game's Subscribe table, id 4;
+    /// 1, 3, 5-7 retired versions of it) raises the Odyle energy cap from
+    /// 560 to 840 and the Shugo keys' from 12 to 21; 8 is auto-loot only.
+    ///
+    /// Read 2026-12-01: a member's login listed eight benefits of id 4 ending
+    /// 2026-12-03 03:34:33 UTC (the game said 1d 9h left), one of id 8; a
+    /// player whose membership had ended listed the same, ended 2026-11-29,
+    /// and the game showed 240/560.
+    fn parse_subscription_packet(&self, packet: &[u8]) {
+        if let Some(ends) = membership_ends_in(packet) {
+            self.data_storage.set_membership_ends(ends);
         }
     }
 
@@ -907,8 +933,9 @@ impl StreamProcessor {
             // is the gate). HoT = 0x0B. This runs on framed perfect packets only, so
             // there is no embedded over-read into adjacent records (the artifact that
             // produced bogus multi-million single-tick "heals" in offline scans).
-            self.data_storage.append_heal(
+            self.data_storage.append_heal_on(
                 actor_info.value,
+                target_info.value,
                 skill_code,
                 amount_info.value as i64,
                 effect_type == 0x0B,
@@ -923,6 +950,14 @@ impl StreamProcessor {
 
         if !self.dot_damage_skill_ids.contains(&skill_code) {
             tracing::trace!("DOT: skill {} not in dot_ids (set size={})", skill_code, self.dot_damage_skill_ids.len());
+            // A monster's tick on you still shows in Floating Numbers.
+            self.data_storage.note_incoming_dot(
+                actor_info.value,
+                target_info.value,
+                skill_code,
+                amount_info.value as i64,
+                self.override_timestamp.unwrap_or_else(crate::clock::now_ms),
+            );
             return;
         }
 
@@ -1266,7 +1301,7 @@ impl StreamProcessor {
                 {
                     tracing::info!("self record: local player '{}' -> entity {}", sanitized, id);
                 }
-                self.data_storage.note_player_server(&sanitized, server);
+                self.data_storage.note_self_record_server(&sanitized, server);
                 self.data_storage.note_self_server(server);
                 // A byte, then level (u32). Confirmed by a level-up, 28
                 // then 29 (Naicha, 2026-10-04), and against the roster's
@@ -2601,6 +2636,13 @@ fn timed_event(packet: &[u8]) -> Option<String> {
 /// The one seen (2026-11-12, Global, 1,730 bytes) ended 4 bytes after the
 /// entity, which the self record 8 s later named as you. A result other than
 /// 0, or a layout that does not end within 8 bytes of the record, names no one.
+/// A login's start: `63 E2` and 5 bytes, `0B 63 E2 03 3F 00 53 00` here and
+/// `... 03 3C 00 50 00` in #213 (the same at every login of each), so only
+/// the opcode and length are read.
+fn login_start(packet: &[u8]) -> bool {
+    packet.len() == 8 && packet.get(1..3) == Some(&[0x63, 0xE2])
+}
+
 fn login_record(packet: &[u8]) -> Option<(u64, i32)> {
     let len = read_varint(packet, 0);
     if len.length <= 0 {
@@ -2747,6 +2789,41 @@ fn odyle_energy_in_list(body: &[u8]) -> Option<(u32, u32)> {
             Entry::Count(entry) => odyle_energy_in(&[entry]),
             Entry::Time(..) => None,
         })
+}
+
+/// The Subscribe table's memberships: those with the Odyle energy benefits.
+const MEMBERSHIPS: [u32; 6] = [1, 3, 4, 5, 6, 7];
+
+/// The latest end (unix ms) of a membership in a `3b e3` subscription list,
+/// 0 when it holds none; None for any other packet, or one that doesn't read
+/// whole.
+fn membership_ends_in(packet: &[u8]) -> Option<i64> {
+    let length = read_varint(packet, 0);
+    if length.length <= 0 {
+        return None;
+    }
+    let at = length.length as usize;
+    if packet.get(at..at + 2)? != [0x3B, 0xE3] {
+        return None;
+    }
+    let count = read_varint(packet, at + 2);
+    if count.length <= 0 || count.value < 0 {
+        return None;
+    }
+    let records = &packet[at + 2 + count.length as usize..];
+    const RECORD: usize = 21;
+    if records.len() != count.value as usize * RECORD {
+        return None;
+    }
+    let u64_at = |r: &[u8], i: usize| u64::from_le_bytes(r[i..i + 8].try_into().unwrap());
+    Some(
+        records
+            .chunks_exact(RECORD)
+            .filter(|r| MEMBERSHIPS.contains(&u32::from_le_bytes(r[1..5].try_into().unwrap())))
+            .map(|r| u64_at(r, 13).min(i64::MAX as u64) as i64)
+            .max()
+            .unwrap_or(0),
+    )
 }
 
 /// One entry count: its id and `[first, second]` value.
@@ -3555,7 +3632,8 @@ fn ownership_at_front(packet: &[u8]) -> Option<(i32, i32, Option<(usize, usize)>
 
     let mut pos = offset + 2;
     let summon_info = read_varint(packet, pos);
-    if summon_info.length <= 0 || summon_info.value < 100 {
+    // Any id but 0: players under 100 too (#210).
+    if summon_info.length <= 0 || summon_info.value < 1 {
         return None;
     }
     let summon_id = summon_info.value;
@@ -3568,7 +3646,7 @@ fn ownership_at_front(packet: &[u8]) -> Option<(i32, i32, Option<(usize, usize)>
     pos += 4;
 
     let owner_info = read_varint(packet, pos);
-    if owner_info.length <= 0 || owner_info.value < 100 {
+    if owner_info.length <= 0 || owner_info.value < 1 {
         return None;
     }
     let owner_id = owner_info.value;
@@ -3602,6 +3680,29 @@ struct Ownership {
     field: std::ops::Range<usize>,
 }
 
+/// The `04 8D` record's owner where it sits in every record seen so far,
+/// right after the fixed field: `<owner varint> <server id u16 LE>
+/// <len><name>`, any id but 0 and the victim's own.
+fn owner_after_fixed(data: &[u8], after_fixed: usize, summon_id: i32) -> Option<Ownership> {
+    let owner = read_varint(data, after_fixed);
+    if owner.length <= 0 || !(1..=99_999).contains(&owner.value) || owner.value == summon_id {
+        return None;
+    }
+    let server_idx = after_fixed + owner.length as usize;
+    let server_id = u16::from_le_bytes([*data.get(server_idx)?, *data.get(server_idx + 1)?]);
+    if !(1000..=2999).contains(&server_id) {
+        return None;
+    }
+    let name_len_idx = server_idx + 2;
+    let name_len = *data.get(name_len_idx)? as usize;
+    let name_end = name_len_idx + 1 + name_len;
+    if !NAME_FIELD_BYTES.contains(&name_len) || name_end > data.len() {
+        return None;
+    }
+    let name = exact_name(&data[name_len_idx + 1..name_end])?;
+    Some(Ownership { summon_id, owner_id: owner.value, server_id, name, field: name_len_idx + 1..name_end })
+}
+
 /// Every `04 8D` record in `data` that names its owner, as
 /// `StreamProcessor::scan_for_embedded_04_8d` reads them.
 fn ownership_records(data: &[u8]) -> Vec<Ownership> {
@@ -3621,8 +3722,12 @@ fn ownership_records(data: &[u8]) -> Vec<Ownership> {
             break;
         }
 
+        // Ids under 100 are players too: a character was entity 45 for a
+        // whole Abyss fight, and its 5 kills and the assists on another
+        // player's (entity 12) were lost (#210). Such records are read only
+        // where the owner sits right after the fixed field, below.
         let summon_info = read_varint(data, search_offset);
-        if summon_info.length <= 0 || !(100..=9_999_999).contains(&summon_info.value) {
+        if summon_info.length <= 0 || !(1..=9_999_999).contains(&summon_info.value) {
             continue;
         }
         let summon_id = summon_info.value;
@@ -3648,7 +3753,18 @@ fn ownership_records(data: &[u8]) -> Vec<Ownership> {
         if data.get(after_fixed).is_none_or(|&b| b == 0) {
             continue;
         }
-        let scan_end = std::cmp::min(data.len().saturating_sub(2), after_fixed + 128);
+        // The owner sits right there in every record seen: over 5,400 in 11
+        // captures, the scan found none elsewhere that read as a record, and
+        // that read found 56 more, all owners under 100 (a player was entity
+        // 35 for a whole capture). It is read there first, any id; the scan
+        // stays for anything else, with the 100 floor that keeps its loose
+        // matches out.
+        let direct = owner_after_fixed(data, after_fixed, summon_id);
+        let scan_end = if direct.is_some() || summon_id < 100 {
+            after_fixed
+        } else {
+            std::cmp::min(data.len().saturating_sub(2), after_fixed + 128)
+        };
         let mut found = None;
         for server_idx in after_fixed + 1..scan_end {
             let server_id = u16::from_le_bytes([data[server_idx], data[server_idx + 1]]);
@@ -3672,7 +3788,7 @@ fn ownership_records(data: &[u8]) -> Vec<Ownership> {
                 break;
             }
         }
-        let Some(record) = found else {
+        let Some(record) = direct.or(found) else {
             continue;
         };
         search_offset = record.field.end;
@@ -5090,6 +5206,13 @@ mod tests {
         p.parse_perfect_packet(&hex("13abfff908020000000000a025260000000000"));
         assert_eq!(storage.abyss_points_at(now + 5_000), Some((132_456, 2_500_000)));
         assert_eq!(storage.abyss_points_at(now + 8_000), Some((133_369, 2_500_000)));
+        // The next gain's hold keeps the last gain, not the login's points: the
+        // dip back to them after each kill counted the zone's AP again in
+        // Shugo's Ledger, each time (1.16M "gained" in 40 min, HappyDon).
+        p.set_override_timestamp(Some(now + 10_000));
+        p.parse_perfect_packet(&hex("13abff700b020000000000a025260000000000"));
+        assert_eq!(storage.abyss_points_at(now + 11_000), Some((133_369, 2_500_000)));
+        assert_eq!(storage.abyss_points_at(now + 13_000), Some((134_000, 2_500_000)));
     }
 
     /// The Abyss Points as the game sent them on 2026-11-02 (132,456, then
@@ -5283,6 +5406,29 @@ mod tests {
         p.parse_perfect_packet(&hex("0d0c6100000987930303"));
         p.parse_perfect_packet(&hex("0f0c61000c01000000040103"));
         assert_eq!(storage.odyle_energy(), Some((0, 1995)));
+    }
+
+    /// A member's login (2026-12-01 14:30 UTC): eight benefits of the
+    /// membership (id 4) from 2026-10-03 to 2026-12-03 03:34:33 UTC, and
+    /// auto-loot (id 8), whose end isn't the membership's.
+    const SUBSCRIPTIONS: &str = "c4013be309220400000057e9d3ffa001000057d5f739a2010000230400000057e9d3ffa001000057d5f739a2010000250400000057e9d3ffa001000057d5f739a2010000260400000057e9d3ffa001000057d5f739a2010000270400000057e9d3ffa001000057d5f739a2010000280400000057e9d3ffa001000057d5f739a2010000290400000057e9d3ffa001000057d5f739a20100002a0400000057e9d3ffa001000057d5f739a20100002c08000000c7915402a1010000334b9c3ea2010000";
+
+    #[test]
+    fn membership_end_from_the_subscription_list() {
+        let (storage, mut p) = processor();
+        assert_eq!(storage.membership_ends(), None);
+        p.parse_perfect_packet(&hex(SUBSCRIPTIONS));
+        // 2026-12-03 03:34:33 UTC.
+        assert_eq!(storage.membership_ends(), Some(1_796_268_873_047));
+        // Only auto-loot: no membership.
+        let only_loot = hex("193be3012c08000000c7915402a1010000334b9c3ea2010000");
+        assert_eq!(membership_ends_in(&only_loot), Some(0));
+        p.parse_perfect_packet(&only_loot);
+        assert_eq!(storage.membership_ends(), Some(0));
+        // A list cut short reads as nothing.
+        let mut cut = hex(SUBSCRIPTIONS);
+        cut.pop();
+        assert_eq!(membership_ends_in(&cut), None);
     }
 
     #[test]
@@ -5617,6 +5763,14 @@ mod tests {
         assert_eq!(server_move(&packet), Some(("193.202.112.81".into(), 13328)));
         assert_eq!(server_move(&hex("1d1636ef100e3139332e3230322e3131322e3831")), None, "cut short");
         assert_eq!(server_move(&hex("0d1636ef1003616263100000")), None, "not an address");
+    }
+
+    #[test]
+    fn a_login_start_is_63_e2_and_five_bytes() {
+        assert!(login_start(&[0x0B, 0x63, 0xE2, 0x03, 0x3F, 0x00, 0x53, 0x00]));
+        assert!(login_start(&[0x0B, 0x63, 0xE2, 0x03, 0x3C, 0x00, 0x50, 0x00]), "#213's");
+        assert!(!login_start(&[0x0C, 0x63, 0xE2, 0x03, 0x3F, 0x00, 0x53, 0x00, 0x00]));
+        assert!(!login_start(&[0x0B, 0x62, 0xE2, 0x03, 0x3F, 0x00, 0x53, 0x00]));
     }
 
     #[test]
@@ -6073,6 +6227,30 @@ mod tests {
         let mut garbled = record.clone();
         garbled[13] = 0x07;
         assert!(!processor.scan_for_embedded_04_8d(&garbled));
+    }
+
+    /// Players under entity 100 (#210): a killer that was entity 45 for an
+    /// Abyss fight (server 1506), and a victim that was entity 54. Both
+    /// records were skipped, and the kills and assists on them lost.
+    #[test]
+    fn kill_records_with_ids_under_100() {
+        let kill = |victim: &[u8], owner: &[u8]| {
+            [&[0x04, 0x8d][..], victim, &[0x57, 0x5f, 0xe1, 0x00], owner, &[0xe2, 0x05, 0x06], b"Killer", &[0x08], b"MyLegion", &[0x01, 0x00]]
+                .concat()
+        };
+        let by_45 = ownership_records(&kill(&[0xec, 0x08], &[0x2d]));
+        assert_eq!(by_45.len(), 1);
+        assert_eq!((by_45[0].summon_id, by_45[0].owner_id, by_45[0].server_id), (1132, 45, 1506));
+        assert_eq!(by_45[0].name, "Killer");
+
+        let of_54 = ownership_records(&kill(&[0x36], &[0xbe, 0x7c]));
+        assert_eq!(of_54.len(), 1);
+        assert_eq!((of_54[0].summon_id, of_54[0].owner_id), (54, 15934));
+
+        // Still nothing when the name doesn't fit, small ids or not.
+        let mut garbled = kill(&[0x36], &[0x0c]);
+        garbled[10] = 0x30;
+        assert!(ownership_records(&garbled).is_empty());
     }
 
     // ===== Stagger gauge (05 E0), from the solo capture of 2026-10-22 =====

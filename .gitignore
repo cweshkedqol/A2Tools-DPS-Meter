@@ -38,6 +38,7 @@ settings.properties
 !/public/plugin-widget.html
 !/public/plugin-dock.html
 !/public/fp-pin.html
+!/public/damage-numbers.html
 !/public/layout-bar.html
 !/public/src/
 /public/src/*
@@ -71,3 +72,5 @@ settings.properties
 
 # Never commit a signing key.
 *.pem
+# A release build's public folder (vite.config.ts): tracked files only.
+/.public-build/
