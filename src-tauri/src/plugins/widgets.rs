@@ -88,6 +88,21 @@ fn closed() -> &'static Mutex<std::collections::HashSet<String>> {
     CLOSED.get_or_init(Mutex::default)
 }
 
+/// The last thing each widget's plugin sent it, numbered. A widget just
+/// opened isn't listening yet when its plugin sends straight after `open`
+/// (Roster's energy alert came up empty, with its chime), so its page hears
+/// it from `plugin_widget_hello`; the number keeps an older copy from
+/// replacing a newer one heard as an event.
+fn last_sent() -> &'static Mutex<HashMap<String, (u64, Value)>> {
+    static LAST: std::sync::OnceLock<Mutex<HashMap<String, (u64, Value)>>> = std::sync::OnceLock::new();
+    LAST.get_or_init(Mutex::default)
+}
+
+fn next_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the widget window `label` is one its plugin closed.
 pub fn is_closed(label: &str) -> bool {
     closed().lock().unwrap_or_else(|p| p.into_inner()).contains(label)
@@ -215,7 +230,42 @@ pub async fn plugin_widget_open(
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         state.settings.set(&size_key(&id, &name), &format!("{},{},{now}", width.round(), height.round()));
     }
+    // One open of a widget at a time: two at once each found no window and
+    // each built one, on Linux both shown. The meter kept the second; the
+    // first stayed on screen, frozen, which nothing could close (Roster's
+    // tracker asked twice 55 ms apart at start, KDE VM, 2026-12-06; Catson).
+    let _opening = Opening::claim(label(&id, &name)).await;
     open(&app, &id, &name, width, height)
+}
+
+/// The widgets being opened now, by label (`plugin_widget_open`).
+fn opening() -> &'static Mutex<std::collections::HashSet<String>> {
+    static OPENING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    OPENING.get_or_init(Mutex::default)
+}
+
+/// A widget's open under way; the next open of it waits for this one to go.
+struct Opening(String);
+
+impl Opening {
+    /// Waits for an open of `label` under way to finish (at most 3 s: one
+    /// stuck must not hold the widget closed for good).
+    async fn claim(label: String) -> Opening {
+        for _ in 0..150 {
+            if opening().lock().unwrap_or_else(|p| p.into_inner()).insert(label.clone()) {
+                return Opening(label);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tracing::debug!("Widgets: {label} still opening after 3 s: opened anyway");
+        Opening(label)
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        opening().lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+    }
 }
 
 /// Open widget `name` of plugin `id`, or show it again if it is open.
@@ -253,6 +303,8 @@ fn open(app: &tauri::AppHandle, id: &str, name: &str, width: f64, height: f64) -
         let _ = spare.destroy();
     }
     let plugin_name = host(&app)?.with(&id, |l| l.manifest.name.clone()).ok_or("no such plugin")?;
+    // A new page: what an earlier one of this name was sent isn't its.
+    last_sent().lock().unwrap_or_else(|p| p.into_inner()).remove(&label(&id, &name));
     let script = format!(
         "window.__A2_PLUGIN_ID__ = {}; window.__A2_WIDGET__ = {};",
         serde_json::to_string(&id).unwrap_or_default(),
@@ -518,10 +570,24 @@ pub fn plugin_widget_place(app: tauri::AppHandle, window: tauri::WebviewWindow, 
     let (x, y) = on_screen((x, y, size.0, size.1), &screens(&app));
     if let Some(state) = app.try_state::<AppState>() {
         state.settings.set(&place_key(&id, &name), &format!("{x},{y}"));
-        state.settings.set(&format!("window.{widget_label}.placed"), &format!("{x},{y},0,0"));
+        // Where the window manager reads it: in KWin's units on KDE Wayland,
+        // by the widget's scale, or for one not open yet the overlay's (an
+        // Event Timers icon placed before it opens; the dock is never shown
+        // there, so its scale says nothing).
+        let main = app.get_webview_window("main");
+        let by = open.as_ref().or(main.as_ref()).unwrap_or(&window);
+        let (kx, ky) = crate::platform::window::window_manager_place(by, x, y);
+        state.settings.set(&format!("window.{widget_label}.placed"), &format!("{kx},{ky},0,0"));
     }
     match open {
-        Some(widget) => widget.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string()),
+        // On KDE Wayland only KWin can move a window that is up: the tracker
+        // growing up from its bottom edge stayed where it was (VM, 2026-12-05).
+        Some(widget) => {
+            if crate::platform::window::move_through_window_manager(&widget, x, y) {
+                return Ok(());
+            }
+            widget.set_position(tauri::PhysicalPosition::new(x, y)).map_err(|e| e.to_string())
+        }
         None => Ok(()),
     }
 }
@@ -548,8 +614,28 @@ pub fn plugin_widget_send(app: tauri::AppHandle, window: tauri::WebviewWindow, p
     if data.to_string().len() > MAX_MESSAGE {
         return Err("message too large".into());
     }
-    let event = serde_json::json!({ "plugin": id, "event": "widget", "data": data });
+    let seq = next_seq();
+    last_sent().lock().unwrap_or_else(|p| p.into_inner()).insert(label(&id, &name), (seq, data.clone()));
+    let event = serde_json::json!({ "plugin": id, "event": "widget", "data": data, "seq": seq });
+    // Its copy in OBS too (stream_overlay), kept for one that opens later.
+    #[cfg(feature = "online")]
+    crate::stream_overlay::bus::publish(Some(&label(&id, &name)), "plugin-event", &event.to_string(), true);
     app.emit_to(label(&id, &name), "plugin-event", event).map_err(|e| e.to_string())
+}
+
+/// What widget `label`'s copy in OBS starts with (`plugin_widget_hello`'s
+/// answer, locked, nothing being edited), if that widget is open.
+#[cfg(feature = "online")]
+pub fn stream_hello(app: &tauri::AppHandle, label: &str) -> Option<Value> {
+    let (id, name) = parse_label(label)?;
+    if is_closed(label) || app.get_webview_window(label).is_none() {
+        return None;
+    }
+    let language = app.try_state::<AppState>().and_then(|s| s.settings.get("dpsMeter.language")).unwrap_or_else(|| "en".into());
+    let plugin_name = host(app).ok().and_then(|h| h.with(&id, |l| l.manifest.name.clone())).unwrap_or_else(|| id.clone());
+    Some(serde_json::json!({ "plugin": id, "name": name, "locked": true, "language": language,
+                             "layout": false, "pluginName": plugin_name,
+                             "clock": crate::server_clock::event() }))
 }
 
 /// Lock (clicks go through, no moving) or unlock all the calling plugin's
@@ -558,15 +644,41 @@ pub fn plugin_widget_send(app: tauri::AppHandle, window: tauri::WebviewWindow, p
 pub fn plugin_widgets_lock(app: tauri::AppHandle, window: tauri::WebviewWindow, plugin: Option<String>, locked: bool) -> Result<(), String> {
     let id = window_plugin(&window, plugin.as_deref())?;
     require(&app, &id, "widgets")?;
-    if let Some(state) = app.try_state::<AppState>() {
-        state.settings.set(&locked_key(&id), if locked { "true" } else { "false" });
-    }
-    for widget in open_widgets(&app, &id) {
-        apply_lock(&widget, locked);
-        let event = serde_json::json!({ "plugin": id, "event": "locked", "data": locked });
-        let _ = widget.emit("plugin-event", event);
-    }
+    set_plugin_lock(&app, &id, locked);
     Ok(())
+}
+
+/// Lock or unlock plugin `id`'s widgets: kept, applied to the open ones, and
+/// told to them and to the plugin's page (a "Lock" checkbox there follows).
+pub(crate) fn set_plugin_lock(app: &tauri::AppHandle, id: &str, locked: bool) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.settings.set(&locked_key(id), if locked { "true" } else { "false" });
+    }
+    let event = serde_json::json!({ "plugin": id, "event": "locked", "data": locked });
+    for widget in open_widgets(app, id) {
+        apply_lock(&widget, locked);
+        let _ = app.emit_to(widget.label(), "plugin-event", event.clone());
+    }
+    crate::plugins::emit_plugin(app, id, event);
+}
+
+/// Whether plugin `id`'s widgets are locked (the layout editor's Lock all).
+pub(crate) fn plugin_locked(app: &tauri::AppHandle, id: &str) -> bool {
+    is_locked(app, id)
+}
+
+/// While the layout is edited, a double-click on a widget's outline locks or
+/// unlocks its plugin's widgets; the new state back. Only the calling
+/// widget's own plugin, and only while editing.
+#[tauri::command]
+pub fn layout_toggle_widget_lock(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<bool, String> {
+    if !crate::layout::editing() {
+        return Err("the layout isn't being edited".into());
+    }
+    let (id, _) = widget_of(&window)?;
+    let locked = !is_locked(&app, &id);
+    set_plugin_lock(&app, &id, locked);
+    Ok(locked)
 }
 
 /// Whether the calling plugin's widgets are locked.
@@ -592,9 +704,13 @@ pub fn plugin_widget_hello(app: tauri::AppHandle, window: tauri::WebviewWindow) 
     let layout = crate::layout::editing();
     let language = app.try_state::<AppState>().and_then(|s| s.settings.get("dpsMeter.language")).unwrap_or_else(|| "en".into());
     let plugin_name = host(&app).ok().and_then(|h| h.with(&id, |l| l.manifest.name.clone())).unwrap_or_else(|| id.clone());
+    let last = last_sent().lock().unwrap_or_else(|p| p.into_inner()).get(window.label()).cloned();
+    let (seq, data) = last.map_or((Value::Null, Value::Null), |(seq, data)| (seq.into(), data));
     Ok(serde_json::json!({ "plugin": id, "name": name, "locked": locked, "language": language,
                            "layout": layout, "pluginName": plugin_name,
-                           "clock": crate::server_clock::event() }))
+                           "clock": crate::server_clock::event(),
+                           "gameMenu": crate::game_menus::for_plugins(),
+                           "last": { "seq": seq, "data": data } }))
 }
 
 /// A widget's message to its plugin's main window, heard there as a
@@ -660,6 +776,10 @@ pub fn show_stand_ins(app: &tauri::AppHandle) {
             continue;
         }
         let widget_label = label(id, name);
+        // Its plugin opening it right now: it shows as that leaves it.
+        if opening().lock().unwrap_or_else(|p| p.into_inner()).contains(&widget_label) {
+            continue;
+        }
         let made = app.get_webview_window(&widget_label).is_none();
         if !made && !is_closed(&widget_label) {
             continue;

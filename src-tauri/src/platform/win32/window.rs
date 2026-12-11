@@ -354,7 +354,10 @@ pub async fn prepare_resize(_window: &tauri::WebviewWindow, _min: tauri::Logical
 
 /// The click-through lock as an input region, on Linux only (see
 /// `linux/window.rs`). Here the pointer watch in `app.rs` does it instead.
-pub fn click_through_except(_window: &tauri::WebviewWindow, _ignore: bool, _keep: Option<(f64, f64, f64, f64, f64)>) -> bool {
+/// A window just built: its click-through set again once mapped (Linux only).
+pub fn settle_click_through(_window: &tauri::WebviewWindow) {}
+
+pub fn click_through_except(_window: &tauri::WebviewWindow, _ignore: bool, _keep: Option<(&[(f64, f64, f64, f64)], f64)>) -> bool {
     false
 }
 
@@ -497,10 +500,36 @@ pub fn places_own_windows() -> bool {
     true
 }
 
+/// The layout editor works here: the meter places its own windows.
+pub fn layout_editable() -> bool {
+    true
+}
+
+/// The meter knows and sets its own windows' places here (KDE Wayland asks KWin).
+pub fn window_manager_places_windows() -> bool {
+    false
+}
+
+/// Nothing to ask here: each window knows its own place.
+pub fn ask_window_manager_places() -> bool {
+    false
+}
+
 /// Where a window is, when the window cannot say: never here, its own
 /// position is right.
 pub fn known_position(_window: &tauri::WebviewWindow) -> Option<(i32, i32)> {
     None
+}
+
+/// A place in pixels as the window manager keeps it: the same here (KDE
+/// Wayland keeps KWin's logical units).
+pub fn window_manager_place(_window: &tauri::WebviewWindow, x: i32, y: i32) -> (i32, i32) {
+    (x, y)
+}
+
+/// The meter moves its own windows here (`set_position`); KDE Wayland asks KWin.
+pub fn move_through_window_manager(_window: &tauri::WebviewWindow, _x: i32, _y: i32) -> bool {
+    false
 }
 
 /// Windows are placed by the meter itself here (Linux on Wayland asks KWin).
@@ -562,6 +591,15 @@ mod browser_args_tests {
         let conf: serde_json::Value = serde_json::from_str(include_str!("../../../tauri.conf.json")).unwrap();
         let main = &conf["app"]["windows"][0];
         assert_eq!(main["additionalBrowserArgs"].as_str(), Some(super::BROWSER_ARGS));
+    }
+
+    /// No debugging port ever ships: a page-profiling session adds one
+    /// (`--remote-debugging-port`) for a while, and a build made from that
+    /// working copy would open it on every player's PC.
+    #[test]
+    fn no_remote_debugging_port_ships() {
+        assert!(!super::BROWSER_ARGS.contains("remote-debugging"), "remove --remote-debugging-port before building");
+        assert!(!include_str!("../../../tauri.conf.json").contains("remote-debugging"), "remove --remote-debugging-port from tauri.conf.json");
     }
 }
 

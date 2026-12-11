@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod decoder;
 pub mod dock;
 pub mod fps;
+pub mod hotkeys;
 pub mod widgets;
 #[cfg(feature = "online")]
 pub mod boss_live;
@@ -72,6 +73,13 @@ pub const HIDE_CLOSED_KEY: &str = "dpsMeter.pluginsHideClosed";
 /// array of ids, whether or not the meter itself hides then. Off by default:
 /// an alert's icon is most use while the game isn't in front.
 pub const HIDE_UNFOCUSED_KEY: &str = "dpsMeter.pluginsHideUnfocused";
+/// Plugins whose windows and widgets stay up while a game menu is open, when
+/// the overlays hide for menus (`game_menus`), a JSON array of ids: a ledger
+/// to read with the inventory open, say.
+pub const SHOW_IN_MENUS_KEY: &str = "dpsMeter.pluginsShowInMenus";
+/// `SHOW_IN_MENUS_KEY` until the player changes it: Shugo's Ledger, read
+/// with the inventory open.
+const SHOW_IN_MENUS_DEFAULT: &[&str] = &["pet-souls"];
 /// Whether AION2 is open, as the plugin event loop last looked.
 static GAME_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -82,12 +90,19 @@ fn hidden_for_game() -> &'static Mutex<std::collections::HashSet<String>> {
     HIDDEN.get_or_init(Default::default)
 }
 
-/// The plugins listed under a setting (`HIDE_CLOSED_KEY`, `HIDE_UNFOCUSED_KEY`).
+/// The plugins listed under a setting (`HIDE_CLOSED_KEY`, `HIDE_UNFOCUSED_KEY`,
+/// `SHOW_IN_MENUS_KEY`, which has a default until first set).
 fn listed(app: &tauri::AppHandle, key: &str) -> Vec<String> {
     app.try_state::<AppState>()
         .and_then(|s| s.settings.get(key))
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_else(|| {
+            if key == SHOW_IN_MENUS_KEY {
+                SHOW_IN_MENUS_DEFAULT.iter().map(|s| s.to_string()).collect()
+            } else {
+                Vec::new()
+            }
+        })
 }
 
 /// Whether any plugin hides when AION2 isn't in front.
@@ -105,6 +120,13 @@ fn hide_closed(app: &tauri::AppHandle) -> Vec<String> {
 /// shown in it does.
 pub fn hides_unfocused(app: &tauri::AppHandle, label: &str) -> bool {
     all_listed(&window_plugins(app, label), &listed(app, HIDE_UNFOCUSED_KEY))
+}
+
+/// Whether the window `label` stays up while a game menu is open: its
+/// plugin is set to, or for the dock, any plugin shown in it.
+pub fn shows_in_menus(app: &tauri::AppHandle, label: &str) -> bool {
+    let list = listed(app, SHOW_IN_MENUS_KEY);
+    window_plugins(app, label).iter().any(|id| list.contains(id))
 }
 
 /// The plugin a window belongs to: its main window or one of its widgets.
@@ -136,10 +158,13 @@ const PLUGIN_SURFACE_COMMANDS: &[&str] = &[
     // a plugin's own window is refused there).
     "dock_close", "dock_fold", "dock_hello", "layout_edit_start", "meter_shown", "open_settings_at", "open_settings_window",
     "open_url", "plugin_abyss_siege", "plugin_boss_follow", "plugin_boss_timers", "plugin_character_sheets", "plugin_close",
-    "plugin_fps_admin", "plugin_fps_watch", "plugin_hello", "plugin_screenshot", "plugin_set_docked", "plugin_storage_get",
+    "plugin_fps_admin", "plugin_fps_watch", "plugin_alive", "plugin_hello", "plugin_log", "plugin_screenshot", "plugin_set_docked", "plugin_storage_get",
     "plugin_storage_set", "plugin_widget_area", "plugin_widget_close", "plugin_widget_drag",
     "plugin_widget_hello", "plugin_widget_open", "plugin_widget_place", "plugin_widget_post",
     "plugin_widget_send", "plugin_widget_where", "plugin_widgets_lock", "plugin_widgets_locked",
+    // A widget's outline, double-clicked in the layout editor: its own
+    // plugin's lock only, only while editing.
+    "layout_toggle_widget_lock",
     "plugin_window", "plugin_window_fit", "set_meter_shown", "start_tool_drag",
 ];
 
@@ -147,6 +172,9 @@ const PLUGIN_SURFACE_COMMANDS: &[&str] = &[
 /// meter's own windows anything, a plugin's window, the dock or a widget only
 /// `PLUGIN_SURFACE_COMMANDS`.
 pub fn allowed_from(label: &str, command: &str) -> bool {
+    if command == "plugin_refresh" {
+        return label == "main";
+    }
     let plugin_surface = is_plugin_window(label) || widgets::parse_label(label).is_some();
     !plugin_surface || PLUGIN_SURFACE_COMMANDS.contains(&command)
 }
@@ -218,6 +246,10 @@ pub fn sync_game_hiding(app: &tauri::AppHandle) {
 const MAX_STORED: usize = 1024 * 1024;
 /// Most storage keys one plugin may keep (#131); the busiest keeps seven.
 const MAX_STORED_KEYS: usize = 256;
+/// Most bytes one plugin may keep in all: 256 keys of 1 MB allowed 256 MB.
+/// The busiest (Shugo's Ledger, its gather pages double-buffered) keeps
+/// about 3 MB; a death-recap sound clip set up to 4 MB.
+const MAX_STORED_TOTAL: u64 = 32 * 1024 * 1024;
 /// How long a decoded event waits before it is stamped with the character and
 /// sent. At login the game sends some data (the pet list) a few records
 /// before the one that says which character is playing; the wait lets that
@@ -249,6 +281,10 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     #[serde(default, skip_serializing)]
     pub decoders: Vec<DecoderSpec>,
+    /// Global hotkeys the player can set for it (permission "hotkeys",
+    /// meter 2.1.10 on; `hotkeys`). Older meters ignore the field.
+    #[serde(default)]
+    pub hotkeys: Vec<hotkeys::HotkeySpec>,
     #[serde(default)]
     pub ui: Option<Value>,
 }
@@ -291,6 +327,8 @@ pub struct PluginsView {
     pub hide_closed: Vec<String>,
     /// Ids of the plugins that hide with the meter when AION2 isn't in front.
     pub hide_unfocused: Vec<String>,
+    /// Ids of the plugins that stay up while a game menu is open.
+    pub show_in_menus: Vec<String>,
     /// Ids of the plugins in a window of their own, not the dock.
     pub own_window: Vec<String>,
 }
@@ -306,6 +344,7 @@ fn view(app: &tauri::AppHandle, host: &PluginHost) -> PluginsView {
         disabled: disabled(app),
         hide_closed: hide_closed(app),
         hide_unfocused: listed(app, HIDE_UNFOCUSED_KEY),
+        show_in_menus: listed(app, SHOW_IN_MENUS_KEY),
         own_window: listed(app, dock::OWN_WINDOW_KEY),
     }
 }
@@ -329,6 +368,8 @@ fn set_disabled(app: &tauri::AppHandle, id: &str, off: bool) {
     if let Ok(host) = host(app) {
         host.set_off(app, id, off);
     }
+    // Its hotkeys go with it, or come back.
+    crate::app::sync_plugin_hotkeys(app);
 }
 
 /// Turn a plugin on (it starts now and with every start of the meter) or off
@@ -366,7 +407,8 @@ pub async fn plugin_set_enabled(app: tauri::AppHandle, id: String, enabled: bool
 
 /// Hide a plugin's windows and widgets while AION2 is closed (`when`
 /// "closed"), or with the meter while AION2 isn't in front ("unfocused"), or
-/// not.
+/// not; or keep them up while a game menu is open ("menus": `hide` false
+/// keeps them up).
 #[tauri::command]
 pub fn plugin_set_hide(app: tauri::AppHandle, id: String, when: String, hide: bool) -> Result<PluginsView, String> {
     if !valid_id(&id) {
@@ -375,12 +417,14 @@ pub fn plugin_set_hide(app: tauri::AppHandle, id: String, when: String, hide: bo
     let key = match when.as_str() {
         "closed" => HIDE_CLOSED_KEY,
         "unfocused" => HIDE_UNFOCUSED_KEY,
-        _ => return Err("closed or unfocused".into()),
+        "menus" => SHOW_IN_MENUS_KEY,
+        _ => return Err("closed, unfocused or menus".into()),
     };
     let state = app.try_state::<AppState>().ok_or("no app state")?;
     let mut ids = listed(&app, key);
     ids.retain(|x| x != &id);
-    if hide {
+    // The menus list holds the plugins that don't hide.
+    if hide != (when == "menus") {
         ids.push(id.clone());
     }
     state.settings.set(key, &serde_json::to_string(&ids).unwrap_or_default());
@@ -416,6 +460,7 @@ struct Pending {
 pub struct PluginHost {
     loaded: RwLock<Vec<Loaded>>,
     errors: RwLock<Vec<PluginInfo>>,
+    local_refresh: Mutex<()>,
     pending: Mutex<Vec<Pending>>,
     /// Wakes the flusher when an event is queued.
     queued: Condvar,
@@ -443,6 +488,7 @@ impl Default for PluginHost {
         PluginHost {
             loaded: RwLock::default(),
             errors: RwLock::default(),
+            local_refresh: Mutex::default(),
             pending: Mutex::default(),
             queued: Condvar::new(),
             log: Mutex::default(),
@@ -555,9 +601,11 @@ fn character(app: &tauri::AppHandle) -> Option<Value> {
             // What items (Rift Stones) added to a time entry, ms by id
             // (meter 2.1.7 on): the "Added Usage Time" beside the basic.
             "contentAdded": Some(list.added).filter(|a| theirs && !a.is_empty()),
-            // The bag's and personal warehouse's stacks (meter 2.1.7 on),
+            // The bag's and personal warehouse's stacks (meter 2.1.7 on), and
+            // the Server Storage's (place "server", shared by the server's
+            // characters: the same at each one's login; meter 2.1.12 on, #209),
             // from each login's list and each change since: `{ item, count,
-            // place: "bag" | "warehouse", expires }`, expires unix ms or
+            // place: "bag" | "warehouse" | "server", expires }`, expires unix ms or
             // null. Null until a login's list came. Only for plugins with
             // the "events:inventory" permission (pluginFrame.js takes it
             // out for the rest).
@@ -567,12 +615,22 @@ fn character(app: &tauri::AppHandle) -> Option<Value> {
                     .map(|st| serde_json::json!({
                         "item": st.item,
                         "count": st.count,
-                        "place": if st.place == crate::capture::inventory::WAREHOUSE { "warehouse" } else { "bag" },
+                        "place": match st.place {
+                            crate::capture::inventory::WAREHOUSE => "warehouse",
+                            crate::capture::inventory::SERVER_STORAGE => "server",
+                            _ => "bag",
+                        },
                         "expires": st.expires,
                     }))
                     .collect::<Vec<_>>()
             }),
             "cooldownReduction": cdr,
+            // When the account's membership ends (unix ms; 0: none in the
+            // account's list), from the subscription list each login sends
+            // (meter 2.1.9 on); null until one came. The account's, so no
+            // owner check: past it the game's caps are 560 Odyle energy and
+            // 12 Shugo keys, before it 840 and 21.
+            "membershipEnds": s.data_storage.membership_ends(),
         })
     })
 }
@@ -622,6 +680,7 @@ fn load_folder(dir: &Path) -> Result<Loaded, String> {
         }
         decoders.push(decoder);
     }
+    hotkeys::check(&manifest.hotkeys, &manifest.permissions)?;
     Ok(Loaded { manifest, dir: dir.to_path_buf(), decoders, reviewed: false })
 }
 
@@ -690,6 +749,8 @@ impl PluginHost {
         *self.loaded.write().unwrap_or_else(|p| p.into_inner()) = loaded;
         *self.errors.write().unwrap_or_else(|p| p.into_inner()) = errors;
         *self.off.write().unwrap_or_else(|p| p.into_inner()) = disabled(app).into_iter().collect();
+        // An install, update or uninstall may bring or take hotkeys.
+        crate::app::sync_plugin_hotkeys(app);
 
         if !self.flusher.swap(true, Ordering::SeqCst) {
             let host = Arc::clone(self);
@@ -716,7 +777,12 @@ impl PluginHost {
                 let mut kda_seq = 0u64;
                 let mut stats_seq = 0u64;
                 let mut sheets_seq = 0u64;
+                let mut second_told = Instant::now();
+                let mut hp_told: Option<Option<(i32, Option<i32>)>> = None;
+                let mut party_told: Option<Value> = None;
+                use crate::logging::watchdog as wd;
                 loop {
+                    wd::plugins_round();
                     // Woken by each queued event; the timeout lets settling
                     // events go once their wait is over.
                     let ready = {
@@ -740,7 +806,22 @@ impl PluginHost {
                         ready.append(&mut more);
                         ready
                     };
+                    wd::PLUGINS.enter(wd::PLUGINS_EVENTS);
                     host.flush(&app, ready);
+                    wd::PLUGINS.leave();
+                    // Once a second to every plugin page, "second": a page's
+                    // own timers stop where the web engine thinks it hidden,
+                    // as the dock always is on Linux (never shown), and
+                    // Event Timers' countdowns froze after an alt-tab or a
+                    // character change (#205, GNOME). A clock driven from
+                    // here keeps going.
+                    if second_told.elapsed() >= Duration::from_secs(1) {
+                        second_told = Instant::now();
+                        wd::PLUGINS.enter(wd::PLUGINS_CLOCK);
+                        broadcast(&app, "second", serde_json::json!(crate::clock::now_ms()));
+                        wd::PLUGINS.leave();
+                        wd::clock_sent();
+                    }
                     // The character as the meter learns it (a login, a switch,
                     // or the meter starting mid-game): open plugins hear it then,
                     // not only when their window opens.
@@ -748,6 +829,22 @@ impl PluginHost {
                     if now != told {
                         host.tell_character(&app, now.clone());
                         told = now;
+                    }
+                    // Your HP as it changes, to plugins with events:character
+                    // (Cooldowns' HP bar showed the mana: the game's resource
+                    // records never carry your HP, #205).
+                    let hp = app.try_state::<AppState>().and_then(|s| s.data_storage.own_hp());
+                    if hp_told != Some(hp) {
+                        hp_told = Some(hp);
+                        host.tell_permitted(&app, "events:character", "hp", hp.map_or_else(|| serde_json::json!({ "hp": null, "max": null }), hp_event));
+                    }
+                    // The party members whose HP the game sends: names and
+                    // classes, to plugins with events:party, as they change.
+                    if let Some(party) = party_event(&app) {
+                        if party_told.as_ref() != Some(&party) {
+                            host.tell_party(&app, &party);
+                            party_told = Some(party);
+                        }
                     }
                     // A map the player opened: its field bosses, to plugins
                     // with feed:boss-timers at once (the shared feed lags).
@@ -1060,6 +1157,18 @@ impl PluginHost {
         }
     }
 
+    /// The party (`party_event`) to each plugin with `events:party`: with
+    /// names only to a reviewed plugin (from the signed catalog); one loaded
+    /// from a folder gets ids and classes, its names null.
+    fn tell_party(&self, app: &tauri::AppHandle, party: &Value) {
+        let ids = self.on_ids(|l| l.manifest.permissions.iter().any(|p| p == "events:party"));
+        for id in ids {
+            let reviewed = self.with(&id, |l| l.reviewed).unwrap_or(false);
+            let data = if reviewed { party.clone() } else { without_names(party) };
+            emit_plugin(app, &id, serde_json::json!({ "plugin": id, "event": "party", "data": data }));
+        }
+    }
+
     /// The character, to every plugin allowed to know it (pluginHost.js hands
     /// an unnumbered event straight on).
     fn tell_character(&self, app: &tauri::AppHandle, who: Option<Value>) {
@@ -1172,6 +1281,11 @@ fn window_plugin(window: &tauri::WebviewWindow, plugin: Option<&str>) -> Result<
 /// Whether plugin `id` is installed and on (a developer copy counts).
 pub fn plugin_on(app: &tauri::AppHandle, id: &str) -> bool {
     host(app).is_ok_and(|h| !h.on_ids(|l| l.manifest.id == id).is_empty())
+}
+
+/// The plugins (on) that ask for `permission`.
+pub(crate) fn ids_with(app: &tauri::AppHandle, permission: &str) -> Vec<String> {
+    host(app).map(|h| h.on_ids(|l| l.manifest.permissions.iter().any(|p| p == permission))).unwrap_or_default()
 }
 
 fn host(app: &tauri::AppHandle) -> Result<Arc<PluginHost>, String> {
@@ -1297,6 +1411,33 @@ fn refresh_windows(app: &tauri::AppHandle, host: &PluginHost) {
     }
 }
 
+fn begin_local_refresh(host: &PluginHost) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    match host.local_refresh.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::WouldBlock) => Err("Plugins are already refreshing.".into()),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+    }
+}
+
+/// Shared by the manual refresh and the local phase of Check for updates.
+fn refresh_local(app: &tauri::AppHandle, host: &Arc<PluginHost>) {
+    host.reload(app);
+    refresh_windows(app, host);
+    restore_windows(app);
+}
+
+/// Main-meter only (allowed_from). Async so window creation can run on the UI thread.
+#[tauri::command]
+pub async fn plugin_refresh(app: tauri::AppHandle) -> Result<(), String> {
+    let host = host(&app)?;
+    {
+        let _refresh = begin_local_refresh(&host)?;
+        refresh_local(&app, &host);
+    }
+    let _ = app.emit_to("settings", "plugins-refreshed-locally", ());
+    Ok(())
+}
+
 /// The catalog's newer versions of installed plugins, each with the entry
 /// to install.
 #[cfg(feature = "online")]
@@ -1337,18 +1478,20 @@ async fn available_updates(app: &tauri::AppHandle, host: &Arc<PluginHost>) -> Re
 #[tauri::command]
 pub async fn plugin_check_updates(app: tauri::AppHandle) -> Result<UpdateCheck, String> {
     let host = host(&app)?;
-    let before: HashMap<String, String> =
-        host.list().into_iter().filter(|p| p.error.is_none()).map(|p| (p.id, p.version)).collect();
-    host.reload(&app);
-    let view = view(&app, &host);
-    let updated = view
-        .plugins
-        .iter()
-        .filter(|p| p.error.is_none() && before.get(&p.id) != Some(&p.version))
-        .map(|p| PluginUpdate { id: p.id.clone(), name: p.name.clone(), from: before.get(&p.id).cloned(), to: p.version.clone() })
-        .collect();
-    refresh_windows(&app, &host);
-    restore_windows(&app);
+    let (view, updated) = {
+        let _refresh = begin_local_refresh(&host)?;
+        let before: HashMap<String, String> =
+            host.list().into_iter().filter(|p| p.error.is_none()).map(|p| (p.id, p.version)).collect();
+        refresh_local(&app, &host);
+        let view = view(&app, &host);
+        let updated = view
+            .plugins
+            .iter()
+            .filter(|p| p.error.is_none() && before.get(&p.id) != Some(&p.version))
+            .map(|p| PluginUpdate { id: p.id.clone(), name: p.name.clone(), from: before.get(&p.id).cloned(), to: p.version.clone() })
+            .collect();
+        (view, updated)
+    };
     #[cfg(feature = "online")]
     let (available, catalog_error) = match available_updates(&app, &host).await {
         Ok(available) => (available, None),
@@ -1374,7 +1517,7 @@ const UPDATE_ALERT_DELAY: Duration = Duration::from_secs(20);
 
 /// The languages the meter's pages come in.
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
-const LANGUAGES: [&str; 10] = ["de", "en", "es", "fr", "ja", "ko", "pt", "ru", "zh-Hans", "zh-Hant"];
+const LANGUAGES: [&str; 11] = ["de", "en", "es", "fr", "ja", "ko", "pt", "ru", "tr", "zh-Hans", "zh-Hant"];
 
 /// The update prompt's words, in the meter's language
 /// (`pluginUpdatePrompt` in the UI translations; the permissions as Settings
@@ -1403,7 +1546,9 @@ struct PromptTexts {
     perm_black_market: String,
     perm_kda: String,
     perm_stats: String,
+    perm_party: String,
     perm_screenshot: String,
+    perm_hotkeys: String,
 }
 
 /// The `stats` event: your stat sheet by `EStat` id, and the cooldown
@@ -1429,8 +1574,7 @@ pub(crate) fn ui_text(app: &tauri::AppHandle, section: &[&str], key: &str, fallb
     let lang = state.settings.get("dpsMeter.language").unwrap_or_else(|| "en".into());
     let lang = LANGUAGES.iter().find(|known| known.eq_ignore_ascii_case(&lang)).copied().unwrap_or("en");
     let load = |lang: &str| -> Option<Value> {
-        let path = state.i18n_data_dir.as_ref()?.join("i18n").join("ui").join(format!("{lang}.json"));
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+        serde_json::from_str(&crate::data_files::read(state.i18n_data_dir.as_deref(), &format!("i18n/ui/{lang}.json"))?).ok()
     };
     [load(lang), load("en")]
         .iter()
@@ -1442,8 +1586,7 @@ pub(crate) fn ui_text(app: &tauri::AppHandle, section: &[&str], key: &str, fallb
 #[cfg_attr(not(feature = "online"), allow(dead_code))]
 fn prompt_texts(data_dir: Option<&Path>, lang: &str) -> PromptTexts {
     let load = |lang: &str| -> Option<Value> {
-        let path = data_dir?.join("i18n").join("ui").join(format!("{lang}.json"));
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+        serde_json::from_str(&crate::data_files::read(data_dir, &format!("i18n/ui/{lang}.json"))?).ok()
     };
     let lang = LANGUAGES.iter().find(|known| known.eq_ignore_ascii_case(lang)).copied().unwrap_or("en");
     let (ui, en) = (load(lang), load("en"));
@@ -1478,8 +1621,41 @@ fn prompt_texts(data_dir: Option<&Path>, lang: &str) -> PromptTexts {
         perm_black_market: perm("permBlackMarket", "See the Black Cloud Merchants' stock when you open their shop: the items and their prices"),
         perm_kda: perm("permKda", "Count your kills, assists and deaths against players, naming the players you kill or help kill"),
         perm_stats: perm("permStats", "See your character's stats, such as cooldown reduction"),
+        perm_party: perm("permParty", "See your party members' names and classes"),
         perm_screenshot: perm("permScreenshot", "Take screenshots of its own window, to the clipboard and your screenshot folder"),
+        perm_hotkeys: perm("permHotkeys", "Use keybinds you set for it in Settings → Keybinds (it is told only of those)"),
     }
+}
+
+/// The party for `events:party`: `[{ id, name, class }]`, the class the
+/// plugins' key ("cleric", the Spiritmaster "elementalist"), each null where
+/// not known yet.
+fn party_event(app: &tauri::AppHandle) -> Option<Value> {
+    let state = app.try_state::<AppState>()?;
+    Some(Value::Array(
+        state
+            .data_storage
+            .party_hp_members()
+            .into_iter()
+            .map(|(id, name, class)| {
+                serde_json::json!({ "id": id, "name": name, "class": class.map(crate::combat::death_recap::class_key) })
+            })
+            .collect(),
+    ))
+}
+
+/// The party with every name null: for a plugin not from the reviewed
+/// catalog, which may have ids and classes but never names.
+fn without_names(party: &Value) -> Value {
+    let mut out = party.clone();
+    if let Value::Array(members) = &mut out {
+        for m in members {
+            if let Some(o) = m.as_object_mut() {
+                o.insert("name".into(), Value::Null);
+            }
+        }
+    }
+    out
 }
 
 /// A permission, in plain words, as Settings words it.
@@ -1498,8 +1674,10 @@ fn describe_permission(t: &PromptTexts, permission: &str) -> String {
         "events:black-market" => t.perm_black_market.clone(),
         "events:kda" => t.perm_kda.clone(),
         "events:stats" => t.perm_stats.clone(),
+        "events:party" => t.perm_party.clone(),
         "events:inventory" => t.perm_inventory.clone(),
         "screenshot" => t.perm_screenshot.clone(),
+        "hotkeys" => t.perm_hotkeys.clone(),
         p => match p.strip_prefix("decoder:") {
             Some(name) => t.perm_decoder.replace("{name}", name),
             None => p.to_string(),
@@ -2436,7 +2614,10 @@ pub fn plugin_close(app: tauri::AppHandle, window: tauri::WebviewWindow, plugin:
 /// What a plugin window's host page needs to start: the manifest, the run's
 /// events so far (the page delivers those it has not yet), and the character
 /// (for `events:character`).
-#[tauri::command]
+// Off the main thread (async): at start ~12 hellos and ~55 storage reads
+// queued there behind the windows being made. Order doesn't matter for
+// these; storage writes stay in order (plugin_storage_set, sync).
+#[tauri::command(async)]
 pub fn plugin_hello(app: tauri::AppHandle, window: tauri::WebviewWindow, plugin: Option<String>, fresh: Option<bool>) -> Result<Value, String> {
     let id = window_plugin(&window, plugin.as_deref())?;
     tracing::debug!("Plugins: {id} starts (in {})", window.label());
@@ -2471,6 +2652,20 @@ pub fn plugin_hello(app: tauri::AppHandle, window: tauri::WebviewWindow, plugin:
         "visible": window_shown(&app, &id),
         "reviewed": reviewed,
         "game": crate::platform::window_detector::find_aion2_window(),
+        "gameMenu": crate::game_menus::for_plugins(),
+        // Your HP now (meter 2.1.13 on), with events:character.
+        "hp": if manifest.permissions.iter().any(|p| p == "events:character") {
+            app.try_state::<AppState>().and_then(|s| s.data_storage.own_hp()).map(hp_event)
+        } else {
+            None
+        },
+        // Your party: each member's id (as `1b 92` names it), name and class
+        // (meter 2.1.18 on), with events:party.
+        "party": if manifest.permissions.iter().any(|p| p == "events:party") {
+            party_event(&app).map(|p| if reviewed { p } else { without_names(&p) })
+        } else {
+            None
+        },
         "ping": app.try_state::<AppState>().and_then(|s| s.ping_tracker.current_ping_ms()),
         "abyssPairing": crate::capture::matchup::latest().map(|m| m.to_json()),
         "supplyBoards": app.try_state::<AppState>()
@@ -2602,12 +2797,36 @@ fn plugin_target(app: &tauri::AppHandle, id: &str) -> String {
     if dock::docks(app, id) { dock::LABEL.to_string() } else { format!("plugin-{id}") }
 }
 
+/// A game menu open or not, as `game_menus::for_plugins` says: to every
+/// plugin and widget (public game state, no permission; meter 2.1.12 on).
+pub fn tell_game_menu(app: &tauri::AppHandle, open: Option<bool>) {
+    let data = serde_json::json!({ "open": open });
+    broadcast(app, "gameMenu", data.clone());
+    // A widget hears its own plugin's events only.
+    for label in app.webview_windows().into_keys() {
+        if let Some((id, _)) = widgets::parse_label(&label) {
+            let event = serde_json::json!({ "plugin": id, "event": "gameMenu", "data": data });
+            let _ = app.emit_to(label.as_str(), "plugin-event", event);
+        }
+    }
+}
+
+/// Your HP and its maximum for plugins: `{ hp, max }`, max null until the
+/// game has said it.
+fn hp_event((hp, max): (i32, Option<i32>)) -> Value {
+    serde_json::json!({ "hp": hp, "max": max })
+}
+
 /// Tell every open plugin window something every plugin may know, such as the
 /// meter's language when the user changes it.
+/// Sent to each plugin window by its label (`emit_to`): `window.emit` is a
+/// global emit in Tauri v2, so each plugin window's send reached every
+/// window, and every page handled each broadcast once per plugin window.
 pub fn broadcast(app: &tauri::AppHandle, event: &str, data: Value) {
-    for (label, window) in app.webview_windows() {
+    let payload = serde_json::json!({ "event": event, "data": data });
+    for label in app.webview_windows().into_keys() {
         if is_plugin_window(&label) {
-            let _ = window.emit("plugin-event", serde_json::json!({ "event": event, "data": data }));
+            let _ = app.emit_to(label.as_str(), "plugin-event", payload.clone());
         }
     }
 }
@@ -2737,11 +2956,92 @@ async fn feed_file(_app: &tauri::AppHandle, _feed: &'static str, _server: u32) -
     Err("this meter is built without network features".into())
 }
 
-#[tauri::command]
+// Off the main thread (async): at start ~12 hellos and ~55 storage reads
+// queued there behind the windows being made. Order doesn't matter for
+// these; storage writes stay in order (plugin_storage_set, sync).
+#[tauri::command(async)]
 pub fn plugin_storage_get(app: tauri::AppHandle, window: tauri::WebviewWindow, plugin: Option<String>, key: String) -> Result<Option<String>, String> {
     let id = window_plugin(&window, plugin.as_deref())?;
     require(&app, &id, "storage")?;
     Ok(std::fs::read_to_string(data_file(&app, &id, &key)?).ok())
+}
+
+/// Most a plugin's line may be, in characters; longer is cut.
+const LOG_LINE_MAX: usize = 300;
+/// Most lines a plugin may log a minute; the rest are counted, and the
+/// count told with its next line.
+const LOG_LINES_PER_MINUTE: u32 = 30;
+
+/// A plugin's line as it goes in the meter's log: one line (line ends and
+/// other control characters are spaces, so it can't pass for the meter's own
+/// lines), at most `LOG_LINE_MAX` characters.
+fn log_line(message: &str) -> String {
+    let mut line: String = message.chars().take(LOG_LINE_MAX).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if message.chars().nth(LOG_LINE_MAX).is_some() {
+        line.push('…');
+    }
+    line
+}
+
+/// Each plugin's lines this minute: when the minute began, lines logged,
+/// lines dropped.
+#[derive(Default)]
+struct LogBudget {
+    since: Option<Instant>,
+    logged: u32,
+    dropped: u32,
+}
+
+impl LogBudget {
+    /// Whether a line at `now` is logged, and how many were dropped before
+    /// it (told with it).
+    fn take(&mut self, now: Instant) -> Option<u32> {
+        if self.since.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60)) {
+            self.since = Some(now);
+            self.logged = 0;
+        }
+        if self.logged >= LOG_LINES_PER_MINUTE {
+            self.dropped += 1;
+            return None;
+        }
+        self.logged += 1;
+        Some(std::mem::take(&mut self.dropped))
+    }
+}
+
+/// A line from a plugin to the meter's debug log (`a2.log`, meter 2.1.18
+/// on), so a report says what a plugin saw, when it saw it: Event Timers'
+/// countdowns froze with nothing in the log to say why (#205). Any plugin
+/// may: it is its player's own log, sent only with their logs.
+// Off the main thread (async): at start ~12 hellos and ~55 storage reads
+// queued there behind the windows being made. Order doesn't matter for
+// these; storage writes stay in order (plugin_storage_set, sync).
+#[tauri::command(async)]
+pub fn plugin_log(window: tauri::WebviewWindow, plugin: Option<String>, message: String) -> Result<(), String> {
+    static BUDGETS: std::sync::OnceLock<Mutex<HashMap<String, LogBudget>>> = std::sync::OnceLock::new();
+    // A widget's too (its page's errors, 2.1.20): its plugin by its window.
+    let id = match widgets::parse_label(window.label()) {
+        Some((id, _)) => id,
+        None => window_plugin(&window, plugin.as_deref())?,
+    };
+    let dropped = BUDGETS.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner()).entry(id.clone()).or_default().take(Instant::now());
+    let Some(dropped) = dropped else { return Ok(()) };
+    let line = log_line(&message);
+    if dropped > 0 {
+        tracing::info!(target: "plugin_log", "{id}: {line} ({dropped} lines before it not logged: more than {LOG_LINES_PER_MINUTE} a minute)");
+    } else {
+        tracing::info!(target: "plugin_log", "{id}: {line}");
+    }
+    Ok(())
+}
+
+/// A plugin's page answering the meter's clock (`a2.js`, every 5 s), for the
+/// stall watchdog: a page that stops while the clock is still sent is said.
+#[tauri::command]
+pub fn plugin_alive(window: tauri::WebviewWindow, plugin: Option<String>) -> Result<(), String> {
+    let id = window_plugin(&window, plugin.as_deref())?;
+    crate::logging::watchdog::page_alive(&id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -2752,13 +3052,33 @@ pub fn plugin_storage_set(app: tauri::AppHandle, window: tauri::WebviewWindow, p
         return Err("value larger than 1 MB".into());
     }
     let file = data_file(&app, &id, &key)?;
+    // `set(key, null)` removes the key: reads back as null all the same, and
+    // no longer counts against the limits (a "null" file did).
+    if value == "null" {
+        return match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        if !file.exists() && std::fs::read_dir(dir).map_or(0, |d| d.count()) >= MAX_STORED_KEYS {
+        let mut keys = 0usize;
+        let mut others = 0u64;
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+            keys += 1;
+            if entry.path() != file {
+                others += entry.metadata().map_or(0, |m| m.len());
+            }
+        }
+        if !file.exists() && keys >= MAX_STORED_KEYS {
             return Err(format!("at most {MAX_STORED_KEYS} storage keys"));
         }
+        if others + value.len() as u64 > MAX_STORED_TOTAL {
+            return Err(format!("plugin storage full ({} MB at most)", MAX_STORED_TOTAL / (1024 * 1024)));
+        }
     }
-    std::fs::write(file, value).map_err(|e| e.to_string())
+    // Whole or not at all: a crash mid-write left a plugin's file cut short.
+    crate::atomic_file::write(&file, value.as_bytes()).map_err(|e| e.to_string())
 }
 
 // ── The plugin files ───────────────────────────────────────────────────────
@@ -2905,7 +3225,19 @@ fn inline_page(html: &str, root: &Path, page_dir: &Path) -> (String, Vec<String>
                 // checkout) was refused, and no plugin ran (2026-10-28).
                 let code = code.replace("</script", "<\\/script").replace("\r\n", "\n").replace('\r', "\n");
                 hashes.push(base64(&sha2::Sha256::digest(code.as_bytes())));
-                out.push_str("<script>");
+                // A script kept as text (type="text/plain", data-clips: a
+                // plugin's built-in voice, run only once wanted) stays text:
+                // inlined as a running script, its megabytes were parsed at
+                // every start. Its hash is listed, so the page can run a
+                // copy of it later.
+                let inert = attribute(tag, "type").is_some_and(|t| t.eq_ignore_ascii_case("text/plain"));
+                if inert {
+                    let clips = attribute(tag, "data-clips").unwrap_or_default();
+                    let clips: String = clips.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    out.push_str(&format!("<script type=\"text/plain\" data-clips=\"{clips}\">"));
+                } else {
+                    out.push_str("<script>");
+                }
                 out.push_str(&code);
                 out.push_str("</script>");
                 rest = &rest[end + 1 + "</script>".len()..];
@@ -3048,6 +3380,7 @@ mod tests {
     fn plugin_windows_reach_only_their_own_commands() {
         for label in ["plugin-ping", "plugins-dock", "pw_ping_ping"] {
             assert!(allowed_from(label, "plugin_storage_get"), "{label}");
+            assert!(allowed_from(label, "plugin_log"), "{label}");
             assert!(allowed_from(label, "open_url"), "{label}");
             for cmd in ["show_update_window", "send_logs_to_dev", "plugin_add_folder", "plugin_install", "update_settings", "capture_screenshot", "set_run_as_admin"] {
                 assert!(!allowed_from(label, cmd), "{label} {cmd}");
@@ -3059,10 +3392,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_the_main_meter_can_refresh_plugins() {
+        assert!(allowed_from("main", "plugin_refresh"));
+        for label in ["settings", "history", "details-123", "plugin-ping", "plugins-dock", "pw_ping_ping"] {
+            assert!(!allowed_from(label, "plugin_refresh"), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_manual_refresh_can_be_retried_after_the_guard_is_released() {
+        let host = super::PluginHost::default();
+        let refresh = super::begin_local_refresh(&host).unwrap();
+        assert!(super::begin_local_refresh(&host).is_err());
+        drop(refresh);
+        assert!(super::begin_local_refresh(&host).is_ok());
+    }
+
+    #[test]
+    fn a_plugins_log_line_is_one_line_and_short() {
+        assert_eq!(super::log_line("tick\nFAKE meter line\r\t"), "tick FAKE meter line  ");
+        let long = "x".repeat(400);
+        let line = super::log_line(&long);
+        assert_eq!(line.chars().count(), super::LOG_LINE_MAX + 1);
+        assert!(line.ends_with('…'));
+        assert_eq!(super::log_line(&"é".repeat(super::LOG_LINE_MAX)), "é".repeat(super::LOG_LINE_MAX));
+    }
+
+    #[test]
+    fn a_plugin_logs_so_many_lines_a_minute_and_says_how_many_it_dropped() {
+        let start = std::time::Instant::now();
+        let mut budget = super::LogBudget::default();
+        for _ in 0..super::LOG_LINES_PER_MINUTE {
+            assert_eq!(budget.take(start), Some(0));
+        }
+        assert_eq!(budget.take(start), None);
+        assert_eq!(budget.take(start + std::time::Duration::from_secs(30)), None);
+        assert_eq!(budget.take(start + std::time::Duration::from_secs(61)), Some(2), "the next minute's first line tells the dropped");
+        assert_eq!(budget.take(start + std::time::Duration::from_secs(62)), Some(0));
+    }
+
     use super::{allowed_from, base64, content_policy, inline_page, inlined_policy, with_meter_fonts, prompt_texts, should_start, take_ready};
     use super::{update_prompt, updates_to_offer, within_reach, Pending, PluginAvailable, PluginInfo, LANGUAGES, SETTLE};
     use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_plugin_not_reviewed_gets_the_party_without_names() {
+        let party = serde_json::json!([{ "id": 7, "name": "Naicha", "class": "cleric" }, { "id": 9, "name": null, "class": null }]);
+        assert_eq!(
+            super::without_names(&party),
+            serde_json::json!([{ "id": 7, "name": null, "class": "cleric" }, { "id": 9, "name": null, "class": null }])
+        );
+    }
 
     fn available(id: &str, from: &str, to: &str, new_permissions: &[&str]) -> PluginAvailable {
         PluginAvailable {
@@ -3227,6 +3609,16 @@ mod tests {
         let policy = inlined_policy("plugin", &hashes);
         assert!(policy.contains(&format!("script-src 'sha256-{}' 'sha256-{}';", hashes[0], hashes[1])), "{policy}");
         assert!(policy.contains("connect-src 'none'"));
+        // Kept as text (a built-in voice run only once wanted): inlined
+        // inert, its hash listed for the copy the page runs later.
+        std::fs::write(dir.join("plugin/voice.js"), "window.V={a:1};").unwrap();
+        let (page, hashes) = inline_page(
+            "<script type=\"text/plain\" data-clips=\"V-x\" src=\"voice.js\"></script>",
+            &root,
+            &root,
+        );
+        assert_eq!(page, "<script type=\"text/plain\" data-clips=\"Vx\">window.V={a:1};</script>");
+        assert_eq!(hashes.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

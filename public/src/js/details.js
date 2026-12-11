@@ -205,6 +205,44 @@ const createDetailsUI = ({
 
   // Deaths in the fight: the selected players' (the fight's own details are
   // everyone's), or "-" where they aren't known (several targets together).
+  // A history fight's parse for the one player picked (Rust crate::ranks):
+  // the one saved at the fight's end, coloured as in the meter (meter.js
+  // parseView), and today's in brackets when it differs. "-" otherwise.
+  // Overall or by CP as the meter's menu has it (meter.js parsePick).
+  const shownParse = (overall, byCp, fig) =>
+    typeof parsePick === "function" && typeof parseModeSaved === "function"
+      ? parsePick(overall, byCp, parseModeSaved(), fig)
+      : overall || null;
+  const renderParseStat = (el) => {
+    el.title = "";
+    const ids = Array.isArray(selectedAttackerIds) ? selectedAttackerIds : [];
+    const actor = historyRecord && ids.length === 1 ? detailsActors.get(Number(ids[0])) : null;
+    const then = shownParse(actor?.parse, actor?.parseCp, actor?.fig);
+    const now = shownParse(actor?.parseNow, actor?.parseCpNow);
+    if (!then && !now) {
+      el.textContent = "-";
+      return;
+    }
+    const add = (parse, brackets) => {
+      const v = parseView(parse);
+      const span = document.createElement("span");
+      span.textContent = brackets ? ` (${v.text})` : v.text;
+      span.style.color = v.color;
+      span.style.fontWeight = brackets ? "400" : "700";
+      if (v.few) span.style.opacity = "0.55";
+      span.title = v.title;
+      el.appendChild(span);
+    };
+    if (then) add(then, false);
+    else el.append("-");
+    if (now && (!then || now.pct !== then.pct)) add(now, true);
+    const built = Number(then?.builtMs) || 0;
+    if (built) {
+      const date = new Date(built).toLocaleDateString();
+      el.title = i18n?.format?.("details.stats.parseAsOf", { date }, `Logs as of ${date}`) ?? `Logs as of ${date}`;
+    }
+  };
+
   const deathCount = (d) => {
     if (!Array.isArray(d?.deaths)) return "-";
     const ids = d !== lastUnfilteredDetails && Array.isArray(selectedAttackerIds) && selectedAttackerIds.length
@@ -327,17 +365,26 @@ const createDetailsUI = ({
       getValue: (d) => peakDps(d),
     },
     { key: "details.stats.damageReceived", fallback: "Damage Taken", getValue: (d) => damageTaken(d) },
+    // The percentile beside Damage Taken, and Parried and Blocked (each two
+    // lines, the perfect share under) side by side, so in two columns the
+    // rows of one height share a row.
     {
-      key: "details.stats.blockedTaken",
-      fallback: "Blocked (Perfect)",
-      tip: ["details.stats.blockedTakenTip", "Of the hits taken: blocked with a shield, and in brackets perfectly blocked"],
-      getValue: (d) => hitsTakenMet(d, "block"),
+      key: "details.stats.parse",
+      fallback: "DPS percentile",
+      tip: ["details.stats.parseTip", "At the fight's end, against the logs then; today's in brackets when it differs"],
+      getValue: () => "-",
     },
     {
       key: "details.stats.parriedTaken",
       fallback: "Parried (Perfect)",
       tip: ["details.stats.parriedTakenTip", "Of the hits taken: parried, and in brackets perfectly parried"],
       getValue: (d) => hitsTakenMet(d, "parry"),
+    },
+    {
+      key: "details.stats.blockedTaken",
+      fallback: "Blocked (Perfect)",
+      tip: ["details.stats.blockedTakenTip", "Of the hits taken: blocked with a shield, and in brackets perfectly blocked"],
+      getValue: (d) => hitsTakenMet(d, "block"),
     },
     { key: "details.stats.deaths", fallback: "Deaths", getValue: (d) => deathCount(d) },
     { key: "details.skills.hits", fallback: "Hits", getValue: (d) => formatCount(d?.totalHits) },
@@ -609,6 +656,10 @@ const createDetailsUI = ({
         }
         return detailsMode === "heal" ? def.getValue(shown) : resolveStatValue(statKey, shown);
       };
+      if (statKey === "details.stats.parse") {
+        renderParseStat(slot.valueEl);
+        continue;
+      }
       if (showSplit && statKey !== "details.stats.empty") {
         const playerVal = valueOf(details, false);
         const totalVal = valueOf(lastUnfilteredDetails, true);
@@ -790,6 +841,8 @@ const createDetailsUI = ({
   // The first time a fight's figures show, its bars slide out from empty
   // (render sets this; see `renderRest`).
   let fillBarsFromZero = false;
+  // The party list last drawn (renderPartyBars).
+  let lastPartyKey = "";
   const renderPartyBars = (stats, battleTimeMs) => {
     if (!detailsPartyListEl) return;
     const sliding = fillBarsFromZero && !reducedMotion();
@@ -797,8 +850,20 @@ const createDetailsUI = ({
     const slides = [];
     const stepping = !sliding && detailsPanel.classList.contains("isReplayPlaying") && !reducedMotion();
     const steps = [];
-    detailsPartyListEl.innerHTML = "";
     const allActors = Array.isArray(stats) ? stats : [];
+    // The list as it would be drawn: when the refresh (every 2 s) brings the
+    // same, nothing is rebuilt, so what plays on it (supporters' crowns)
+    // isn't cut short.
+    const partyKey = JSON.stringify([
+      allActors.map((a) => {
+        const row = detailsActors.get(Number(a.actorId));
+        return [a.actorId, a.totalDmg, a.contributionPct, a.isOthers ? 1 : 0, a.job, row?.nickname, row?.isSupporter ? 1 : 0, row?.parse?.pct, row?.parseCp?.pct, row?.combatPower, row?.gearScore];
+      }),
+      selectedAttackerIds, battleTimeMs, showPeak, getPartyStat?.(), window._dpsApp?.localPlayerId, window._dpsApp?.parseMode,
+    ]);
+    if (!sliding && !stepping && partyKey === lastPartyKey && detailsPartyListEl.childElementCount) return;
+    lastPartyKey = partyKey;
+    detailsPartyListEl.innerHTML = "";
     if (allActors.length === 0) return;
     // Every player (up to the 24 an upload allows), plus the unattributed
     // aggregate when present. Others must not push a real player out of the
@@ -838,7 +903,9 @@ const createDetailsUI = ({
       const isSelected = Array.isArray(selectedAttackerIds) && selectedAttackerIds.includes(actorId);
 
       const bar = document.createElement("div");
-      bar.className = "detailsPartyBar" + (isSelected ? " isSelected" : "") + (!actor.isOthers && actorId === localId ? " isUser" : "");
+      bar.className = "detailsPartyBar" + (isSelected ? " isSelected" : "") + (!actor.isOthers && actorId === localId ? " isUser" : "")
+        // A supporter's bar as their meter row: the gold hairline at its foot.
+        + (detailsActors.get(actorId)?.isSupporter ? " isSupporterRow" : "");
       // The meter's colour theme: the class colour, and the place from the
       // top (for the spectrum themes).
       if (color) bar.style.setProperty("--class-fill", color);
@@ -961,8 +1028,26 @@ const createDetailsUI = ({
           '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" stroke="rgba(28,16,0,0.9)" ' +
           'stroke-width="1.3" stroke-linejoin="round" paint-order="stroke" aria-hidden="true">' +
           '<path d="M3 9l4.6 3.4L12 6l4.4 6.4L21 9l-1.9 8.6H4.9z"/><rect x="4.6" y="18.6" width="14.8" height="2.4" rx="0.6"/>' +
-          '<circle cx="3" cy="8.4" r="1.7"/><circle cx="12" cy="5" r="1.9"/><circle cx="21" cy="8.4" r="1.7"/></svg>';
-        contentEl.appendChild(badgeEl);
+          '<circle cx="3" cy="8.4" r="1.7"/><circle cx="12" cy="5" r="1.9"/><circle cx="21" cy="8.4" r="1.7"/></svg>' +
+      // The flash across the crown and the stars round it (styles.css, html.supporterFlair).
+      '<span class="supporterGlint"></span><span class="supporterSparkles"><i>✦</i><i>✦</i><i>✦</i><i>✦</i><i>✦</i></span>';
+        // Beside the name, before the figure's column.
+        nameEl.after(badgeEl);
+      }
+      // The DPS percentile, as on the meter's rows (meter.js parseView): the
+      // one saved at the fight's end, overall or by CP as the meter's menu has it.
+      const rowParse =
+        typeof parsePick === "function" && typeof parseModeSaved === "function"
+          ? parsePick(actorRow?.parse, actorRow?.parseCp, parseModeSaved(), actorRow?.fig)
+          : actorRow?.parse;
+      if (!actor.isOthers && rowParse && typeof parseView === "function") {
+        const pv = parseView(rowParse);
+        const parseEl = document.createElement("span");
+        parseEl.className = "parseBadge" + (pv.few ? " few" : "") + (pv.text === "100" || pv.text === "100°" ? " gold" : "") + (pv.text === "–" ? " none" : "");
+        parseEl.textContent = pv.text;
+        parseEl.title = pv.title;
+        parseEl.style.setProperty("--parse-color", pv.color);
+        contentEl.appendChild(parseEl);
       }
       contentEl.appendChild(dpsEl);
       contentEl.appendChild(dmgEl);
@@ -4177,6 +4262,11 @@ const createDetailsUI = ({
     const ctx = buildPartyBarStats();
     renderPartyBars(ctx?.stats || lastDetails?.perActorStats, ctx?.battleTimeMs || lastDetails?.battleTimeMs);
   };
+  // The parse shown changed (overall or by CP): the bars and the stats again.
+  const refreshParse = () => {
+    refreshPartyStat();
+    if (lastDetails) renderStats(lastDetails, { compact: activeCompactMode });
+  };
 
   // ── Fight replay hooks (fightReplay.js) ──
   // A saved fight replayed to a moment: fightReplay.js cuts the record to it
@@ -4271,5 +4361,5 @@ const createDetailsUI = ({
   });
   fightCompare?.reset();
 
-  return { open, close, isOpen, isPinned, render, updateLabels, refresh, updateGridColumns, openHistoryFight, resetDetailsMode, refreshPartyStat, getChatResult };
+  return { open, close, isOpen, isPinned, render, updateLabels, refresh, updateGridColumns, openHistoryFight, resetDetailsMode, refreshPartyStat, refreshParse, getChatResult };
 };
